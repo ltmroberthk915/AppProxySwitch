@@ -31,7 +31,7 @@ LRESULT CALLBACK aboutProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             SetWindowLongPtrW(wnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
 
             const std::wstring versionLine =
-                std::wstring(L"AppProxySwitch ") + appVersionWide() + L"（MIT 许可）";
+                std::wstring(L"AppProxySwitch  版本号 ") + appVersionWide() + L"（MIT 许可）";
             auto Sc = [](int v) { return Scaled(v); };
             setLayoutDpi(GetDpiForWindow(wnd));
             const wchar_t* lines[] = {
@@ -120,13 +120,19 @@ void showAboutDialog(HWND parent) {
         registered = true;
     }
     RECT prc{};
-    GetWindowRect(parent, &prc);
+    // A tray request can arrive while the main window is minimized off-screen.
+    if (!IsWindowVisible(parent) || IsIconic(parent)) {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &prc, 0);
+    } else {
+        GetWindowRect(parent, &prc);
+    }
     int w = Scaled(600), h = Scaled(430);
     int x = prc.left + (prc.right - prc.left - w) / 2;
     int y = prc.top + (prc.bottom - prc.top - h) / 2;
-    HWND wnd = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, L"关于",
+    HWND wnd = CreateWindowExW(WS_EX_DLGMODALFRAME, wc.lpszClassName, txt::kAbout,
                                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, x, y, w, h,
                                nullptr, nullptr, wc.hInstance, nullptr);
+    if (!wnd) return;
     EnableWindow(parent, FALSE);
     ShowWindow(wnd, SW_SHOW);
     MSG msg;
@@ -137,7 +143,7 @@ void showAboutDialog(HWND parent) {
         }
     }
     EnableWindow(parent, TRUE);
-    SetForegroundWindow(parent);
+    if (IsWindowVisible(parent) && !IsIconic(parent)) SetForegroundWindow(parent);
 }
 
 }  // namespace aps::gui

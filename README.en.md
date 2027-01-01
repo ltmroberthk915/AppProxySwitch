@@ -1,5 +1,7 @@
 # AppProxySwitch
 
+**1.3.12** shows the current version on the About button and in the system tray menu. The About dialog also shows it in the title and first line. [Release notes](docs/RELEASE-1.3.12-ABOUT.md)
+
 **1.3.11** waits for the first scan before routing connections through the selected automatic outlet. The SOCKS5 relay honors the configured write timeout, which defaults to 15 seconds without progress. This release also reduces background CPU use and fixes settings that were ignored. [Release notes](docs/RELEASE-1.3.11-DISCOVERY-CPU.md)
 
 **1.3.10** discovers unfamiliar SOCKS5 proxies by checking their listener, owning process and protocol. Automatic port repair is enabled by default for compatible Clash/Mihomo cores. The main window shows the replacement port after verification. [Release notes](docs/RELEASE-1.3.10-PROXY-DISCOVERY.md)
@@ -19,11 +21,11 @@ Per-application network routing for Windows. Route selected applications' TCP
 connections through a local SOCKS5 endpoint, with independent rules, multiple
 outlets, automatic core discovery, and an active connections view.
 
-The current version is **1.3.11**.
+The current version is **1.3.12**.
 
 ## Downloads
 
-The [1.3.11 release](https://github.com/ltmroberthk915/AppProxySwitch/releases/tag/v1.3.11)
+The [1.3.12 release](https://github.com/ltmroberthk915/AppProxySwitch/releases/tag/v1.3.12)
 provides a Windows x64 installer and a portable ZIP. Stop the engine and exit
 from the tray before upgrading.
 

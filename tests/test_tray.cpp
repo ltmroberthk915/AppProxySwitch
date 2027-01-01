@@ -59,6 +59,16 @@ HWND fakeOwner() {
 
 }  // namespace
 
+APS_TEST(tray, about_menu_shows_build_version) {
+    HMENU menu = TrayIcon::createMenu();
+    EXPECT_TRUE(menu != nullptr);
+    wchar_t label[128]{};
+    const int length = GetMenuStringW(menu, kTrayCmdAbout, label, 128, MF_BYCOMMAND);
+    DestroyMenu(menu);
+    EXPECT_TRUE(length > 0);
+    EXPECT_TRUE(label == std::wstring(L"关于 v") + appVersionWide());
+}
+
 APS_TEST(tray, explorer_restart_forces_readd_and_preserves_tooltip) {
     resetFake();
     {

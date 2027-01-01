@@ -1,4 +1,4 @@
-// Tray icon + context menu (打开主界面 / 开启全部规则 / 停止截流 / 退出).
+// Tray icon + context menu.
 #pragma once
 
 #include <windows.h>
@@ -7,6 +7,14 @@
 #include <string>
 
 namespace aps::gui {
+
+enum {
+    kTrayCmdOpen = 5001,
+    kTrayCmdEnableAll = 5002,
+    kTrayCmdStop = 5003,
+    kTrayCmdExit = 5004,
+    kTrayCmdAbout = 5005,
+};
 
 class TrayIcon {
 public:
@@ -27,6 +35,8 @@ public:
     void setTooltip(const wchar_t* text);
     // Balloon notification (used once when the window is hidden to tray).
     void showBalloon(const wchar_t* title, const wchar_t* msg);
+    // The caller owns the returned popup menu.
+    static HMENU createMenu();
     // Shows the context menu (blocks until chosen). Returns the command id.
     int showMenu();
 

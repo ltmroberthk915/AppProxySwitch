@@ -357,9 +357,9 @@ void MainWindow::buildUi() {
     lblConns_ = mkStatic(txt::kConnectionsGroup, 12, 556, 500, 20);
     conns_.create(hwnd_, inst_, Sc(12), Sc(580), Sc(960), Sc(120));
 
-    btnFlush_ = mkButton(txt::kFlushConns, IDC_BTN_FLUSH, 12, 528, 180, 26);
-    btnClearLog_ = mkButton(txt::kClearLog, IDC_BTN_CLEARLOG, 200, 528, 100, 26);
-    btnAbout_ = mkButton(txt::kAbout, IDC_BTN_ABOUT, 308, 528, 80, 26);
+    btnFlush_ = mkButton(txt::kFlushConns, IDC_BTN_FLUSH, 12, 528, 156, 26);
+    btnClearLog_ = mkButton(txt::kClearLog, IDC_BTN_CLEARLOG, 176, 528, 88, 26);
+    btnAbout_ = mkButton(txt::kAbout, IDC_BTN_ABOUT, 272, 528, 116, 26);
     btnOutlets_ = mkButton(txt::kManageOutlets, IDC_BTN_OUTLETS, 396, 528, 100, 26);
     btnExport_ = mkButton(txt::kExportConfig, IDC_BTN_EXPORT, 700, 528, 96, 26);
     btnImport_ = mkButton(txt::kImportConfig, IDC_BTN_IMPORT, 804, 528, 96, 26);
@@ -510,9 +510,9 @@ void MainWindow::layout(int w, int h) {
     move(rules_.hwnd(), margin, Scaled(220), w - 2 * margin, rulesH);
     move(lblConns_, margin, connTitleY, Scaled(500), titleH);
     move(conns_.hwnd(), margin, connListY, w - 2 * margin, connH);
-    move(btnFlush_, margin, btnsY, Scaled(180), btnH);
-    move(btnClearLog_, margin + Scaled(188), btnsY, Scaled(100), btnH);
-    move(btnAbout_, margin + Scaled(296), btnsY, Scaled(80), btnH);
+    move(btnFlush_, margin, btnsY, Scaled(156), btnH);
+    move(btnClearLog_, margin + Scaled(164), btnsY, Scaled(88), btnH);
+    move(btnAbout_, margin + Scaled(260), btnsY, Scaled(116), btnH);
     move(btnOutlets_, margin + Scaled(384), btnsY, Scaled(100), btnH);
     move(chkAutoSwitch_, margin + Scaled(500), btnsY + Scaled(2), Scaled(110),
          Scaled(22));
@@ -1048,19 +1048,23 @@ void MainWindow::onTrayEvent(LPARAM lParam) {
     }
     if (lParam == WM_CONTEXTMENU || lParam == WM_RBUTTONUP) {
         switch (tray_.showMenu()) {
-            case 5001:  // open
+            case kTrayCmdOpen:
                 showFromUserRequest("tray-menu");
                 break;
-            case 5002: {  // enable all rules
+            case kTrayCmdEnableAll: {
                 auto next = cfg_;
                 for (auto& r : next.cfg.rules) r.enabled = true;
                 if (commitConfig(std::move(next))) refreshRules();
                 break;
             }
-            case 5003:
+            case kTrayCmdStop:
                 stopEngineFromUi();
                 break;
-            case 5004:
+            case kTrayCmdAbout:
+                if (IsWindowEnabled(hwnd_))
+                    SendMessageW(hwnd_, WM_COMMAND, IDC_BTN_ABOUT, 0);
+                break;
+            case kTrayCmdExit:
                 exitApp();
                 break;
             default:

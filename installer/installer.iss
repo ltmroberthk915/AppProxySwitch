@@ -1,7 +1,7 @@
 ﻿; AppProxySwitch installer (Inno Setup 6).
 ; UTF-8 with BOM: Chinese strings are kept as-is.
 #define MyAppName "AppProxySwitch"
-#define MyAppVersion "1.3.11"
+#define MyAppVersion "1.3.12"
 #define MyAppExeName "AppProxySwitch.exe"
 
 [Setup]

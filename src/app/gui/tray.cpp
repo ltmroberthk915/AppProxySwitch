@@ -7,13 +7,6 @@
 
 namespace aps::gui {
 
-enum {
-    kTrayCmdOpen = 5001,
-    kTrayCmdEnableAll = 5002,
-    kTrayCmdStop = 5003,
-    kTrayCmdExit = 5004,
-};
-
 TrayIcon::~TrayIcon() { remove(); }
 
 bool TrayIcon::create(HWND owner) {
@@ -83,13 +76,21 @@ void TrayIcon::showBalloon(const wchar_t* title, const wchar_t* msg) {
     notifyIcon_(NIM_MODIFY, &nid);
 }
 
-int TrayIcon::showMenu() {
+HMENU TrayIcon::createMenu() {
     HMENU menu = CreatePopupMenu();
+    if (!menu) return nullptr;
     AppendMenuW(menu, MF_STRING, kTrayCmdOpen, txt::kTrayOpen);
     AppendMenuW(menu, MF_STRING, kTrayCmdEnableAll, txt::kTrayEnableAll);
     AppendMenuW(menu, MF_STRING, kTrayCmdStop, txt::kTrayStop);
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, kTrayCmdAbout, txt::kAbout);
     AppendMenuW(menu, MF_STRING, kTrayCmdExit, txt::kTrayExit);
+    return menu;
+}
+
+int TrayIcon::showMenu() {
+    HMENU menu = createMenu();
+    if (!menu) return 0;
     SetForegroundWindow(owner_);
     POINT pt{};
     GetCursorPos(&pt);

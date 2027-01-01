@@ -260,6 +260,31 @@ void TrayIcon::showBalloon(const wchar_t*, const wchar_t*) {}
 int TrayIcon::showMenu() { return 0; }
 }  // namespace aps::gui
 
+APS_TEST(mainwindow, about_version_fits_before_and_after_dpi_rebuild) {
+    WindowFixture f;
+    for (int cycle = 0; cycle < 2; ++cycle) {
+        if (cycle) f.dpiChanged();
+        EXPECT_TRUE(textOf(findControl(f.hwnd(), 116)) ==
+                    std::wstring(L"关于 v") + appVersionWide());
+        LONG right = 0;
+        for (int id : {114, 115, 116, 117}) {
+            HWND button = findControl(f.hwnd(), id);
+            const auto label = textOf(button);
+            const auto rect = bounds(button);
+            HDC dc = GetDC(button);
+            auto font = SelectObject(dc, reinterpret_cast<HFONT>(SendMessageW(button, WM_GETFONT, 0, 0)));
+            SIZE size{};
+            const BOOL measured = GetTextExtentPoint32W(dc, label.c_str(), static_cast<int>(label.size()), &size);
+            SelectObject(dc, font);
+            ReleaseDC(button, dc);
+            EXPECT_TRUE(measured && !label.empty());
+            EXPECT_TRUE(rect.right - rect.left >= size.cx + Scaled(8));
+            if (id != 114) EXPECT_TRUE(rect.left > right);
+            right = rect.right;
+        }
+    }
+}
+
 APS_TEST(mainwindow, save_preflight_blocks_external_changes_and_invalid_edits) {
     GuiConfigState state;
     state.cfg = aps::Config::makeDefault();

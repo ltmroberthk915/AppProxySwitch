@@ -5,12 +5,16 @@
 #include <windows.h>
 #include <commctrl.h>
 
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <map>
 #include <string>
 
 #include "main_window.hpp"
+#include "about_dlg.hpp"
 #include "app.hpp"
+#include "aps/log.hpp"
 #include "aps/string_util.hpp"
 #include "mock_socks_server.hpp"
 #include "testlib/appsw_test.h"
@@ -21,6 +25,9 @@ namespace {
 int clientConstructions = 0;
 int mutations = 0;
 int fixtureRuleCount = 1;
+bool fixtureStartMinimized = false;
+bool fixtureSaveFails = false;
+std::wstring fixtureConfigPath;
 std::string fixtureRuleOutlet;
 std::string lastTestRequestId;
 const std::string snapshot = R"({
@@ -212,7 +219,9 @@ bool EngineClient::sendSubRefresh() { return rejectMutation(); }
 
 GuiConfigState loadOrCreateConfig() {
     GuiConfigState state;
+    state.path = fixtureConfigPath;
     state.cfg = Config::makeDefault();
+    state.cfg.ui.startMinimized = fixtureStartMinimized;
     state.cfg.routing.autoOutletId = "auto-test";
     state.cfg.nodeMonitor.nodeClasses = {"GROUP:Test group"};
     Outlet outlet;
@@ -231,7 +240,11 @@ GuiConfigState loadOrCreateConfig() {
     state.loaded = true;
     return state;
 }
-bool saveConfig(GuiConfigState&, std::string*) { return rejectMutation(); }
+bool saveConfig(GuiConfigState&, std::string* error) {
+    ++mutations;
+    if (fixtureSaveFails && error) *error = "simulated conflict";
+    return !fixtureSaveFails;
+}
 bool upsertRule(GuiConfigState&, const Rule&, std::string*) { return rejectMutation(); }
 bool deleteRule(GuiConfigState&, const std::string&, std::string*) { return rejectMutation(); }
 std::optional<Rule> findRule(const GuiConfigState&, const std::string&) { return {}; }
@@ -246,6 +259,72 @@ void TrayIcon::setTooltip(const wchar_t*) {}
 void TrayIcon::showBalloon(const wchar_t*, const wchar_t*) {}
 int TrayIcon::showMenu() { return 0; }
 }  // namespace aps::gui
+
+APS_TEST(mainwindow, save_preflight_blocks_external_changes_and_invalid_edits) {
+    GuiConfigState state;
+    state.cfg = aps::Config::makeDefault();
+    std::string error;
+    EXPECT_FALSE(validateGuiSave(state, std::nullopt, &error));
+    state.loaded = true;
+    EXPECT_TRUE(validateGuiSave(state, std::nullopt, &error));
+    state.savedBytes = R"({"proxy":{"port":7890}})";
+    EXPECT_TRUE(validateGuiSave(state, state.savedBytes, &error));
+    EXPECT_FALSE(validateGuiSave(state, std::nullopt, &error));
+    EXPECT_FALSE(validateGuiSave(state, std::string(R"({"proxy":{"port":7891}})"), &error));
+    state.cfg.proxy.port = 70000;
+    EXPECT_FALSE(validateGuiSave(state, state.savedBytes, &error));
+    state.cfg.proxy.port = state.cfg.relay.port;
+    EXPECT_FALSE(validateGuiSave(state, state.savedBytes, &error));
+    state.cfg = aps::Config::makeDefault();
+    state.cfg.exclusions.extraNames.emplace_back(1u << 20, 'x');
+    EXPECT_FALSE(validateGuiSave(state, state.savedBytes, &error));
+}
+
+APS_TEST(mainwindow, imported_settings_replace_editors_and_pending_credentials) {
+    WindowFixture f;
+    SetDlgItemTextW(f.hwnd(), 108, L"unsaved");
+    SetDlgItemTextW(f.hwnd(), 120, L"unsaved");
+    auto cfg = aps::Config::makeDefault();
+    cfg.proxy.host = "127.0.0.2";
+    cfg.proxy.port = 18081;
+    cfg.proxy.username = "imported";
+    cfg.nodeMonitor.enabled = false;
+    cfg.nodeMonitor.repairPortConflicts = true;
+    cfg.routing.dnsCleanup = true;
+    cfg.routing.coverAppDirAlways = false;
+    std::string error;
+    EXPECT_TRUE(f.window->applyImportedConfig(cfg, &error));
+    EXPECT_TRUE(textOf(findControl(f.hwnd(), 105)) == L"127.0.0.2");
+    EXPECT_TRUE(textOf(findControl(f.hwnd(), 106)) == L"18081");
+    EXPECT_TRUE(textOf(findControl(f.hwnd(), 107)) == L"imported");
+    EXPECT_EQ(GetWindowTextLengthW(findControl(f.hwnd(), 108)), 0);
+    EXPECT_EQ(GetWindowTextLengthW(findControl(f.hwnd(), 120)), 0);
+    EXPECT_EQ(IsDlgButtonChecked(f.hwnd(), 119), BST_UNCHECKED);
+    EXPECT_EQ(IsDlgButtonChecked(f.hwnd(), 132), BST_CHECKED);
+    EXPECT_EQ(IsDlgButtonChecked(f.hwnd(), 127), BST_CHECKED);
+    EXPECT_EQ(IsDlgButtonChecked(f.hwnd(), 125), BST_UNCHECKED);
+    const int writes = mutations;
+    SendMessageW(f.hwnd(), WM_COMMAND, 130, 0);
+    EXPECT_EQ(mutations, writes);
+}
+
+APS_TEST(mainwindow, failed_save_keeps_current_settings_and_skips_reload) {
+    WindowFixture f;
+    f.window->onPipeState(true);
+    const auto previous = textOf(findControl(f.hwnd(), 106));
+    auto cfg = aps::Config::makeDefault();
+    cfg.proxy.port = 18223;
+    std::string error;
+    fixtureSaveFails = true;
+    const bool saved = f.window->applyImportedConfig(cfg, &error);
+    fixtureSaveFails = false;
+    EXPECT_FALSE(saved);
+    EXPECT_TRUE(error == "simulated conflict");
+    EXPECT_TRUE(textOf(findControl(f.hwnd(), 106)) == previous);
+    EXPECT_EQ(mutations, 1);
+    SendMessageW(f.hwnd(), WM_COMMAND, 130, 0);
+    EXPECT_EQ(mutations, 1);
+}
 
 APS_TEST(mainwindow, background_layout_preserves_top_level_visibility) {
     WindowFixture f;
@@ -351,6 +430,57 @@ APS_TEST(mainwindow, wrapped_nodes_stay_still_after_resize_dpi_and_inner_scroll)
         f.dpiChanged();
     }
     EXPECT_EQ(mutations,0);
+}
+
+APS_TEST(mainwindow, autostart_changes_require_confirmation_and_propagate_failure) {
+    mutations = 0;
+    EXPECT_TRUE(applyAboutAutostart(false, false, true));
+    EXPECT_TRUE(applyAboutAutostart(true, true, true));
+    EXPECT_EQ(mutations, 0);
+    // setAutostart in this executable rejects every write without using HKCU.
+    EXPECT_FALSE(applyAboutAutostart(true, false, true));
+    EXPECT_EQ(mutations, 1);
+    mutations = 0;
+}
+
+APS_TEST(mainwindow, pending_restart_is_visible_and_never_automatic) {
+    WindowFixture f;
+    f.window->onPipeState(true);
+    f.window->onPipeMessage(R"({"type":"STATUS","state":"RUNNING","restart_required":true})");
+    EXPECT_TRUE(hasText(f.hwnd(), L"运行中（配置待重启引擎）"));
+    f.window->onPipeMessage(R"({"type":"STATUS","state":"RUNNING","restart_required":false})");
+    EXPECT_TRUE(hasText(f.hwnd(), L"运行中"));
+    EXPECT_EQ(mutations, 0);
+}
+
+APS_TEST(mainwindow, minimized_start_can_be_restored_without_mutating_the_engine) {
+    fixtureStartMinimized = true;
+    WindowFixture f;
+    fixtureStartMinimized = false;
+    EXPECT_TRUE(IsIconic(f.hwnd()) != FALSE);
+    SendMessageW(f.hwnd(), WM_APP_SHOW, 0, 0);
+    EXPECT_FALSE(IsIconic(f.hwnd()) != FALSE);
+    EXPECT_TRUE(IsWindowVisible(f.hwnd()) != FALSE);
+    EXPECT_EQ(mutations, 0);
+}
+
+APS_TEST(mainwindow, status_refresh_adopts_log_level_without_reapplying_start_minimized) {
+    namespace fs = std::filesystem;
+    const auto path = fs::temp_directory_path() /
+        (L"aps-prefs-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+         std::to_wstring(GetTickCount64()) + L".json");
+    fixtureConfigPath = path.wstring();
+    WindowFixture f;
+    fixtureConfigPath.clear();
+    const auto previous = aps::log::level();
+    aps::log::setLevel(aps::log::Level::Info);
+    std::ofstream(path) << R"({"version":1,"logging":{"level":"error"},"ui":{"start_minimized":true}})";
+    f.window->onPipeMessage(R"({"type":"STATUS","state":"RUNNING"})");
+    EXPECT_TRUE(aps::log::level() == aps::log::Level::Error);
+    EXPECT_FALSE(IsIconic(f.hwnd()) != FALSE);
+    EXPECT_EQ(mutations, 0);
+    aps::log::setLevel(previous);
+    fs::remove(path);
 }
 
 APS_TEST(mainwindow, minimized_window_stays_minimized_during_background_updates) {

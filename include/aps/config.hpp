@@ -111,10 +111,8 @@ struct RoutingSettings {
     // unrelated applications retain their native answers.
     bool dnsCleanupGlobal = false;
     bool ipv6Enabled = false;         // reserved (v1 is IPv4-only)
-    // The single "active" outlet id (manual or auto-discovered). When set,
-    // it overrides the per-outlet enabled flags: only this outlet carries
-    // traffic, everything else falls back to the default egress. "" = use
-    // the outlets' enabled flags (legacy behavior).
+    // Active outlet for unbound rules. Explicit rule bindings still win.
+    // Missing or disabled outlets fall back to the default proxy.
     std::string autoOutletId;
     // GLOBAL master switch for rule children coverage (default ON): every
     // rule covers its WHOLE app directory regardless of its per-rule

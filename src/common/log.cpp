@@ -6,12 +6,20 @@
 #include <atomic>
 #include <mutex>
 
+#include "aps/config.hpp"
 #include "aps/path_util.hpp"
 #include "aps/time_util.hpp"
 
 namespace aps::log {
 
 namespace {
+
+Level parseLevel(std::string_view s) {
+    if (s == "debug") return Level::Debug;
+    if (s == "warn") return Level::Warn;
+    if (s == "error") return Level::Error;
+    return Level::Info;
+}
 
 struct LogState {
     std::mutex mu;
@@ -57,6 +65,14 @@ HANDLE openFile(const std::wstring& path) {
                        FILE_ATTRIBUTE_NORMAL, nullptr);
 }
 
+// max_files counts archives in addition to the live log. Only touch
+// numbered archives for this logger in the supported configuration range.
+void trimArchives(const LogState& s, int keep) {
+    for (int i = keep + 1; i <= 32; ++i) {
+        DeleteFileW(logFilePath(s.dir, s.base + L".log." + std::to_wstring(i)).c_str());
+    }
+}
+
 void rotateIfNeeded(LogState& s) {
     // Caller holds the mutex.
     if (s.file == INVALID_HANDLE_VALUE) return;
@@ -65,7 +81,7 @@ void rotateIfNeeded(LogState& s) {
     if (size.QuadPart < static_cast<LONGLONG>(s.maxFileMb) * 1024 * 1024) return;
 
     closeFile(s);
-    // <base>.log.(N-1) <- <base>.log.N ... <base>.log.1 <- <base>.log
+    // <base>.log.N <- <base>.log.(N-1) ... <base>.log.1 <- <base>.log
     for (int i = s.maxFiles - 1; i >= 1; --i) {
         std::wstring from = logFilePath(s.dir, s.base + L".log." + std::to_wstring(i));
         std::wstring to = logFilePath(s.dir, s.base + L".log." + std::to_wstring(i + 1));
@@ -84,6 +100,7 @@ bool init(const std::wstring& dir, Level level, int maxFileMb, int maxFiles,
     auto& s = state();
     std::lock_guard<std::mutex> lk(s.mu);
     closeFile(s);
+    s.inited = false;
     if (!ensureDirectory(dir)) return false;
     s.dir = dir;
     s.base = baseName ? baseName : L"aps";
@@ -92,7 +109,21 @@ bool init(const std::wstring& dir, Level level, int maxFileMb, int maxFiles,
     s.maxFiles = maxFiles > 0 ? maxFiles : 5;
     s.file = openFile(logFilePath(dir, s.base + L".log"));
     s.inited = s.file != INVALID_HANDLE_VALUE;
+    if (s.inited) trimArchives(s, s.maxFiles);
     return s.inited;
+}
+
+bool init(const std::wstring& dir, const LoggingSettings& settings, const wchar_t* baseName) {
+    return init(dir, parseLevel(settings.level), settings.maxFileMb, settings.maxFiles, baseName);
+}
+
+void configure(const LoggingSettings& settings) {
+    auto& s = state();
+    std::lock_guard<std::mutex> lk(s.mu);
+    s.level.store(parseLevel(settings.level), std::memory_order_relaxed);
+    s.maxFileMb = settings.maxFileMb;
+    if (s.inited && settings.maxFiles < s.maxFiles) trimArchives(s, settings.maxFiles);
+    s.maxFiles = settings.maxFiles;
 }
 
 void shutdown() {
@@ -116,7 +147,8 @@ void write(Level level, std::string_view msg) {
     std::string utf8 = std::format("{} [{}] {}\r\n", formatLocalTime(nowMs()),
                                    levelTag(level), msg);
     std::lock_guard<std::mutex> lk(s.mu);
-    if (!s.inited || s.file == INVALID_HANDLE_VALUE) return;
+    if (!s.inited || s.file == INVALID_HANDLE_VALUE ||
+        level < s.level.load(std::memory_order_relaxed)) return;
     rotateIfNeeded(s);
     DWORD written = 0;
     WriteFile(s.file, utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
@@ -127,9 +159,7 @@ void clear() {
     std::lock_guard<std::mutex> lk(s.mu);
     closeFile(s);
     if (s.dir.empty()) return;
-    for (int i = 1; i <= s.maxFiles + 1; ++i) {
-        DeleteFileW(logFilePath(s.dir, s.base + L".log." + std::to_wstring(i)).c_str());
-    }
+    trimArchives(s, 0);
     DeleteFileW(logFilePath(s.dir, s.base + L".log").c_str());
     if (s.inited) s.file = openFile(logFilePath(s.dir, s.base + L".log"));
 }

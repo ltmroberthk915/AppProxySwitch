@@ -106,10 +106,9 @@ NAT 项跟踪 `nextSeqRelayToApp`（每次回程改写时更新 = seq+payload+SY
 
 ## 7. 失败语义
 
-- fail-open（默认）：健康检查（TCP+SOCKS5 greeting，连败 2 次降级/连成
-  3 次恢复）→ 降级时新 SYN 直连；10s 后仍降级则对存量 NAT 注 RST 拆链，
-  应用自动重连直连。
-- fail-closed：降级时丢弃规则进程的新 SYN（拒绝而非直连）。
+- 健康检查按出口判断。首次失败也计入 `health_fail_threshold`，连续失败达到阈值才降级。
+  默认出口降级超过 10 秒后，拆除使用该出口的连接。独立出口和本地 TCP DNS 桥接继续运行。
+- 命中代理规则的出口不可用时，`fail_mode=open`（默认）放行新 SYN，`closed` 丢弃新 SYN。
 - relay accept 到未知对端：立即 abortive close（本 relay 永不成为无鉴权
   开放代理）。
 - 会话上限：超限后新 SYN 直连 + 状态告警（fail-open 方向）。

@@ -261,7 +261,7 @@ MainWindow* MainWindow::create(HINSTANCE inst) {
                                   nullptr, nullptr, inst, self);
     guiDiagStep(self->hwnd_ ? "win: CreateWindowExW ok" : "win: CREATEWINDOW FAILED");
     g_main = self;
-    ShowWindow(self->hwnd_, SW_SHOW);
+    ShowWindow(self->hwnd_, self->cfg_.cfg.ui.startMinimized ? SW_SHOWMINNOACTIVE : SW_SHOW);
     UpdateWindow(self->hwnd_);
     return self;
 }
@@ -329,10 +329,6 @@ void MainWindow::buildUi() {
     editApiSecret_ = mkEdit(IDC_EDIT_APISECRET, 184, 132, 280, 22, ES_PASSWORD);
     lblEffectiveProxy_ = mkStatic(L"当前出口：等待引擎报告", 12, 162, 960, 26);
     SetWindowLongPtrW(lblEffectiveProxy_, GWLP_ID, IDC_LBL_EFFECTIVE);
-
-    SetWindowTextW(editHost_, utf8ToWide(cfg_.cfg.proxy.host).c_str());
-    SetWindowTextW(editPort_, std::to_wstring(cfg_.cfg.proxy.port).c_str());
-    SetWindowTextW(editUser_, utf8ToWide(cfg_.cfg.proxy.username).c_str());
 
     // --- rules group ----------------------------------------------------------
     mkStatic(txt::kRulesGroup, 12, 194, 420, 20);
@@ -437,7 +433,7 @@ void MainWindow::buildUi() {
     ensureRowsFromConfig();
     applyEngineData(lastEngineOutlets_);
     updateRadioChecks();
-    refreshClassButtonText();
+    syncConfigControls();
     if (subRefreshActive_) SetWindowTextW(btnSubRefresh_, txt::kSubRefreshing);
 
     // IPC client wiring (background thread -> UI via posted messages).
@@ -629,13 +625,45 @@ void MainWindow::refreshRules() {
 void MainWindow::refreshStatusText() {
     const wchar_t* s = stateLabel(engineState_);
     std::wstring text = pipeConnected_ ? s : (std::wstring(s) + L"（引擎未连接）");
+    if (pipeConnected_ && restartRequired_) text += L"（配置待重启引擎）";
     setTextIfChanged(lblState_, text.c_str());
     tray_.setTooltip((std::wstring(txt::kAppTitle) + L" - " + s).c_str());
     EnableWindow(btnStop_, pipeConnected_);
     EnableWindow(btnStart_, !pipeConnected_ && !engineLaunching_);
 }
 
-void MainWindow::applyProxySettingsFromUi() {
+void MainWindow::syncConfigControls() {
+    const auto& cfg = cfg_.cfg;
+    SetWindowTextW(editHost_, utf8ToWide(cfg.proxy.host).c_str());
+    SetWindowTextW(editPort_, std::to_wstring(cfg.proxy.port).c_str());
+    SetWindowTextW(editUser_, utf8ToWide(cfg.proxy.username).c_str());
+    SetWindowTextW(editPass_, L"");
+    SetWindowTextW(editApiSecret_, L"");
+    SetWindowTextW(chkDnsClean_, cfg.routing.dnsCleanupGlobal ? L"全局 DNS" : txt::kDnsCleanSwitch);
+    CheckDlgButton(hwnd_, IDC_CHK_DNSCLEAN, cfg.routing.dnsCleanup ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd_, IDC_CHK_COVERDIR, cfg.routing.coverAppDirAlways ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd_, IDC_CHK_AUTOSWITCH, cfg.nodeMonitor.enabled ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(hwnd_, IDC_CHK_PORT_REPAIR, cfg.nodeMonitor.repairPortConflicts ? BST_CHECKED : BST_UNCHECKED);
+    std::vector<std::pair<const char*, const wchar_t*>> items;
+    for (size_t i = 0; i < kRegionCount; ++i)
+        items.emplace_back(kRegions[i].code, kRegions[i].label);
+    SetWindowTextW(btnRegion_, selectionSummary(cfg.nodeMonitor.regions, items).c_str());
+    refreshClassButtonText();
+}
+
+bool MainWindow::commitConfig(GuiConfigState next, std::string* error) {
+    std::string err;
+    if (!saveConfig(next, &err)) {
+        if (error) *error = std::move(err);
+        else MessageBoxW(hwnd_, msgWith(txt::kSaveFailed, err).c_str(), txt::kAppTitle, MB_ICONERROR);
+        return false;
+    }
+    cfg_ = std::move(next);
+    if (engine_ && engine_->connected()) engine_->sendReload();
+    return true;
+}
+
+bool MainWindow::applyProxySettingsFromUi() {
     wchar_t host[128] = L"", port[16] = L"", user[256] = L"", pass[256] = L"";
     GetWindowTextW(editHost_, host, 128);
     GetWindowTextW(editPort_, port, 16);
@@ -644,33 +672,39 @@ void MainWindow::applyProxySettingsFromUi() {
     std::string hostUtf8 = wideToUtf8(host);
     int portNum = _wtoi(port);
     if (hostUtf8.empty()) hostUtf8 = "127.0.0.1";
-    if (portNum < 1 || portNum > 65535) portNum = 7891;
+    if (portNum < 1 || portNum > 65535 || wcsspn(port, L"0123456789") != wcslen(port)) {
+        MessageBoxW(hwnd_, L"代理端口必须在 1 到 65535 之间。", txt::kAppTitle, MB_ICONERROR);
+        return false;
+    }
     bool changed = cfg_.cfg.proxy.host != hostUtf8 || cfg_.cfg.proxy.port != portNum ||
                    cfg_.cfg.proxy.username != wideToUtf8(user);
-    cfg_.cfg.proxy.host = hostUtf8;
-    cfg_.cfg.proxy.port = portNum;
-    cfg_.cfg.proxy.username = wideToUtf8(user);
+    auto next = cfg_;
+    next.cfg.proxy.host = hostUtf8;
+    next.cfg.proxy.port = portNum;
+    next.cfg.proxy.username = wideToUtf8(user);
     if (GetWindowTextLengthW(editPass_) > 0) {
-        cfg_.cfg.setPlainPassword(wideToUtf8(pass));
+        next.cfg.setPlainPassword(wideToUtf8(pass));
+        if (next.cfg.proxy.passwordEnc.empty()) {
+            MessageBoxW(hwnd_, L"代理密码加密失败。", txt::kAppTitle, MB_ICONERROR);
+            return false;
+        }
         changed = true;
     }
     if (editApiSecret_ && GetWindowTextLengthW(editApiSecret_) > 0) {
         wchar_t apisecret[256] = L"";
         GetWindowTextW(editApiSecret_, apisecret, 256);
-        cfg_.cfg.proxy.clashApi.secretEnc =
+        next.cfg.proxy.clashApi.secretEnc =
             crypto::protectToBase64(wideToUtf8(apisecret));
-        cfg_.cfg.proxy.clashApi.host = "127.0.0.1";  // keep auto-detect on
+        if (next.cfg.proxy.clashApi.secretEnc.empty()) {
+            MessageBoxW(hwnd_, L"API 密钥加密失败。", txt::kAppTitle, MB_ICONERROR);
+            return false;
+        }
         changed = true;
     }
-    std::string err;
-    if (changed && !saveConfig(cfg_, &err)) {
-        MessageBoxW(hwnd_, msgWith(txt::kSaveFailed, err).c_str(),
-                    txt::kAppTitle, MB_ICONERROR);
-        return;
-    }
-    if (changed && engine_ && engine_->connected()) {
-        engine_->sendReload();
-    }
+    if (changed && !commitConfig(std::move(next))) return false;
+    SetWindowTextW(editPass_, L"");
+    SetWindowTextW(editApiSecret_, L"");
+    return true;
 }
 
 std::string MainWindow::proxyTargetKey() const {
@@ -799,6 +833,7 @@ void MainWindow::addRuleFromPath(const std::wstring& path, const wchar_t* name,
         if (!fromDialog->name.empty()) r.name = fromDialog->name;
         r.outlet = fromDialog->outlet;
         r.action = fromDialog->action;
+        r.enabled = fromDialog->enabled;
         r.includeChildren = fromDialog->includeChildren;
     }
     // Guard against system-wide directories (a rule there would proxy
@@ -858,20 +893,19 @@ void MainWindow::deleteRuleUi(const std::string& ruleId) {
 }
 
 void MainWindow::toggleRule(const std::string& ruleId, bool enabled) {
-    for (auto& r : cfg_.cfg.rules) {
+    auto next = cfg_;
+    for (auto& r : next.cfg.rules) {
         if (r.id == ruleId) {
             r.enabled = enabled;
-            std::string err;
-            saveConfig(cfg_, &err);
-            break;
+            if (!commitConfig(std::move(next))) refreshRules();
+            return;
         }
     }
-    if (engine_ && engine_->connected()) engine_->sendReload();
 }
 
 void MainWindow::startEngineFromUi() {
     if (engineLaunching_) return;
-    applyProxySettingsFromUi();
+    if (!applyProxySettingsFromUi()) return;
     engineLaunching_ = true;
     engineState_ = "STARTING";
     refreshStatusText();
@@ -887,27 +921,43 @@ void MainWindow::startEngineFromUi() {
     }).detach();
 }
 
-void MainWindow::stopEngineFromUi(bool confirm) {
-    if (confirm && cfg_.cfg.ui.confirmStop) {
+void MainWindow::refreshPreferences() {
+    // Reuse status/activation notifications instead of adding a polling timer.
+    // Do not rebuild the controls or discard in-progress edits on a reload.
+    WIN32_FILE_ATTRIBUTE_DATA info{};
+    if (cfg_.path.empty() ||
+        !GetFileAttributesExW(cfg_.path.c_str(), GetFileExInfoStandard, &info) ||
+        CompareFileTime(&preferencesTime_, &info.ftLastWriteTime) == 0) return;
+    Config next;
+    std::string error;
+    std::vector<std::string> warnings;
+    bool missing = false;
+    if (!loadConfigFile(cfg_.path, next, &error, &warnings, &missing) ||
+        missing || !next.validate(&error)) return;
+    preferencesTime_ = info.ftLastWriteTime;
+    cfg_.cfg.logging = next.logging;
+    cfg_.cfg.ui.confirmStop = next.ui.confirmStop;
+    cfg_.cfg.ui.startMinimized = next.ui.startMinimized;
+    log::configure(next.logging);
+}
+
+bool MainWindow::stopEngineFromUi() {
+    if (!engine_ || !engine_->connected()) return true;
+    refreshPreferences();
+    if (cfg_.cfg.ui.confirmStop) {
         if (MessageBoxW(hwnd_, txt::kConfirmStopEngine, txt::kAppTitle,
                         MB_YESNO | MB_ICONQUESTION) != IDYES) {
-            return;
+            return false;
         }
     }
-    if (engine_ && engine_->connected()) {
-        engine_->sendStop();
-    }
+    engine_->sendStop();
     engineState_ = "STOPPING";
     refreshStatusText();
+    return true;
 }
 
 void MainWindow::clearLogs() {
-    std::wstring dir = appDataDir();
-    if (dir.empty()) return;
-    log::shutdown();
     log::clear();
-    log::init(dir + L"\\logs", log::Level::Info, cfg_.cfg.logging.maxFileMb,
-              cfg_.cfg.logging.maxFiles, L"aps-gui");
 }
 
 void MainWindow::exportConfigUi() {
@@ -958,19 +1008,26 @@ void MainWindow::importConfigUi() {
         return;   // zero changes on failure
     }
     for (const auto& w : warns) log::wf("import: {}", w);
-    cfg_.cfg = std::move(out);
-    std::string serr;
-    saveConfig(cfg_, &serr);          // atomic write; the engine's 1s config
-                                      // watcher picks it up even without RELOAD
-    if (engine_ && engine_->connected()) engine_->sendReload();
+    if (applyImportedConfig(std::move(out), &err))
+        MessageBoxW(hwnd_, txt::kImportOk, txt::kAppTitle, MB_ICONINFORMATION);
+    else
+        MessageBoxW(hwnd_, msgWith(txt::kSaveFailed, err).c_str(), txt::kAppTitle, MB_ICONERROR);
+}
+
+bool MainWindow::applyImportedConfig(Config out, std::string* error) {
+    GuiConfigState imported = cfg_;
+    imported.cfg = std::move(out);
+    if (!commitConfig(std::move(imported), error)) return false;
+    pendingOutlet_.clear();
+    syncConfigControls();
     refreshRules();
     ensureRowsFromConfig();
     updateRadioChecks();
-    MessageBoxW(hwnd_, txt::kImportOk, txt::kAppTitle, MB_ICONINFORMATION);
+    return true;
 }
 
 void MainWindow::exitApp() {
-    stopEngineFromUi(/*confirm=*/false);
+    if (!stopEngineFromUi()) return;
     // Give the engine a moment to shut down cleanly.
     for (int i = 0; i < 30 && pipeConnected_; ++i) Sleep(50);
     DestroyWindow(hwnd_);
@@ -995,15 +1052,13 @@ void MainWindow::onTrayEvent(LPARAM lParam) {
                 showFromUserRequest("tray-menu");
                 break;
             case 5002: {  // enable all rules
-                for (auto& r : cfg_.cfg.rules) r.enabled = true;
-                std::string err;
-                saveConfig(cfg_, &err);
-                refreshRules();
-                if (engine_ && engine_->connected()) engine_->sendReload();
+                auto next = cfg_;
+                for (auto& r : next.cfg.rules) r.enabled = true;
+                if (commitConfig(std::move(next))) refreshRules();
                 break;
             }
             case 5003:
-                stopEngineFromUi(true);
+                stopEngineFromUi();
                 break;
             case 5004:
                 exitApp();
@@ -1016,6 +1071,7 @@ void MainWindow::onTrayEvent(LPARAM lParam) {
 
 void MainWindow::onPipeState(bool connected) {
     pipeConnected_ = connected;
+    if (!connected) restartRequired_ = false;
     if (!connected) {
         engineState_ = "STOPPED";
         pendingOutlet_.clear();
@@ -1068,8 +1124,11 @@ void MainWindow::onPipeMessage(const std::string& jsonLine) {
     const std::string type = t->asString();
     if (const auto* proxy = v.find("effective_proxy")) refreshEffectiveProxy(proxy);
     if (type == "STATUS") {
+        refreshPreferences();
         const json::Value* s = v.find("state");
         if (s && s->isString()) engineState_ = s->asString();
+        const auto* pending = v.find("restart_required");
+        restartRequired_ = pending && pending->asBool();
         refreshStatusText();
         // Subscription-refresh round-trip: the engine's sub_refresh field is
         // the single source of truth for the button state. "running" ->
@@ -1675,25 +1734,24 @@ void MainWindow::activateOutletById(const std::string& outletId) {
     // A manual outlet being activated must also be enabled so rules that
     // explicitly bind to it keep working. Other outlets' enabled flags are
     // left alone: they govern explicit per-rule bindings, not activation.
+    auto next = cfg_;
     if (!isDefault) {
-        for (auto& o : cfg_.cfg.outlets) {
+        for (auto& o : next.cfg.outlets) {
             if (o.id == outletId) o.enabled = true;
         }
     }
-    cfg_.cfg.routing.autoOutletId = isDefault ? "" : outletId;
-    std::string err;
-    saveConfig(cfg_, &err);
-    if (engine_ && engine_->connected()) engine_->sendReload();
-    updateRadioChecks();
+    next.cfg.routing.autoOutletId = isDefault ? "" : outletId;
     pendingOutlet_.clear();   // handshake done: allow future clicks
+    commitConfig(std::move(next));
+    updateRadioChecks();
 }
 
 void MainWindow::toggleAutoSwitch() {
     bool on = SendMessageW(chkAutoSwitch_, BM_GETCHECK, 0, 0) == BST_CHECKED;
-    cfg_.cfg.nodeMonitor.enabled = on;
-    std::string err;
-    saveConfig(cfg_, &err);
-    if (engine_ && engine_->connected()) engine_->sendReload();
+    auto next = cfg_;
+    next.cfg.nodeMonitor.enabled = on;
+    if (!commitConfig(std::move(next)))
+        CheckDlgButton(hwnd_, IDC_CHK_AUTOSWITCH, cfg_.cfg.nodeMonitor.enabled ? BST_CHECKED : BST_UNCHECKED);
 }
 
 void MainWindow::refreshClassButtonText() {
@@ -1726,16 +1784,15 @@ void MainWindow::onClassChanged() {
     std::vector<std::string> sel =
         showMultiCheckPopup(hwnd_, rc, pitems, cfg_.cfg.nodeMonitor.nodeClasses);
     if (sel == cfg_.cfg.nodeMonitor.nodeClasses) return;  // dismissed
-    cfg_.cfg.nodeMonitor.nodeClasses = sel;
+    auto next = cfg_;
+    next.cfg.nodeMonitor.nodeClasses = sel;
+    if (!commitConfig(std::move(next))) return;
     SetWindowTextW(btnClass_, selectionSummary(sel, pitems).c_str());
-    std::string err;
-    saveConfig(cfg_, &err);
     for (auto& row : nodeRows_) {
         SetWindowTextW(row.lblStatus, txt::kRegionSwitching);
         SetWindowTextW(row.lblSwitch, L"");
     }
     if (engine_ && engine_->connected()) {
-        engine_->sendReload();
         engine_->sendNodeSwitch("");   // immediate re-probe & class-aware re-select
     }
 }
@@ -1750,10 +1807,10 @@ void MainWindow::onRegionChanged() {
     std::vector<std::string> sel =
         showMultiCheckPopup(hwnd_, rc, items, cfg_.cfg.nodeMonitor.regions);
     if (sel == cfg_.cfg.nodeMonitor.regions) return;  // dismissed
-    cfg_.cfg.nodeMonitor.regions = sel;
+    auto next = cfg_;
+    next.cfg.nodeMonitor.regions = sel;
+    if (!commitConfig(std::move(next))) return;
     SetWindowTextW(btnRegion_, selectionSummary(sel, items).c_str());
-    std::string err;
-    saveConfig(cfg_, &err);
     // Immediate visual feedback: measurement takes a few seconds even with
     // the parallel probing — the rows must SAY they are switching instead of
     // silently showing the old node (measured: users read 30s of stale
@@ -1763,7 +1820,6 @@ void MainWindow::onRegionChanged() {
         SetWindowTextW(row.lblSwitch, L"");
     }
     if (engine_ && engine_->connected()) {
-        engine_->sendReload();
         // Immediate feedback: re-probe every outlet and re-select in-region.
         engine_->sendNodeSwitch("");
     }
@@ -1787,6 +1843,9 @@ LRESULT MainWindow::wndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     switch (msg) {
+        case WM_ACTIVATE:
+            if (LOWORD(wp) != WA_INACTIVE) refreshPreferences();
+            return DefWindowProcW(wnd, msg, wp, lp);
         case WM_CREATE:
             // Adopt the window's true monitor DPI before laying out children.
             setLayoutDpi(GetDpiForWindow(hwnd_));
@@ -1852,7 +1911,7 @@ LRESULT MainWindow::wndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             int id = LOWORD(wp);
             switch (id) {
                 case IDC_BTN_START: startEngineFromUi(); return 0;
-                case IDC_BTN_STOP: stopEngineFromUi(true); return 0;
+                case IDC_BTN_STOP: stopEngineFromUi(); return 0;
                 case IDC_BTN_TEST: testProxyAsync(); return 0;
                 case IDC_BTN_SAVE_PROXY: applyProxySettingsFromUi(); return 0;
                 case IDC_BTN_OFFLINE:
@@ -1877,24 +1936,29 @@ LRESULT MainWindow::wndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDC_BTN_EXPORT: exportConfigUi(); return 0;
                 case IDC_BTN_IMPORT: importConfigUi(); return 0;
                 case IDC_BTN_CLEARLOG: clearLogs(); return 0;
-                case IDC_BTN_ABOUT: showAboutDialog(hwnd_); return 0;
+                case IDC_BTN_ABOUT: {
+                    const bool before = autostartEnabled();
+                    showAboutDialog(hwnd_);
+                    cfg_.cfg.ui.autostart = autostartEnabled();
+                    if (cfg_.cfg.ui.autostart != before) {
+                        std::string error;
+                        if (!saveConfig(cfg_, &error))
+                            MessageBoxW(hwnd_, msgWith(txt::kSaveFailed, error).c_str(), txt::kAppTitle, MB_ICONERROR);
+                    }
+                    return 0;
+                }
                 case IDC_BTN_OUTLETS: {
-                    auto outlets = cfg_.cfg.outlets;
-                    if (showOutletsDialog(hwnd_, outlets)) {
-                        cfg_.cfg.outlets = std::move(outlets);
-                        // Hand-edited activation state supersedes the
-                        // single-outlet override (otherwise the engine keeps
-                        // routing by autoOutletId and the dialog's enabled
-                        // checkboxes would appear to have no effect).
-                        cfg_.cfg.routing.autoOutletId.clear();
-                        std::string err;
-                        saveConfig(cfg_, &err);
-                        if (engine_ && engine_->connected()) engine_->sendReload();
+                    auto next = cfg_;
+                    if (showOutletsDialog(hwnd_, next.cfg.outlets, next.cfg.routing.autoOutletId) &&
+                        next.cfg.toJson().dump() != cfg_.cfg.toJson().dump() &&
+                        commitConfig(std::move(next))) {
                         // The user just set the activation state BY HAND; a
                         // stale pendingOutlet_ from an earlier speed-test
                         // click must not overwrite it when a delayed status
                         // push arrives.
                         pendingOutlet_.clear();
+                        refreshRules();
+                        ensureRowsFromConfig();
                     }
                     updateRadioChecks();
                     return 0;
@@ -1920,19 +1984,19 @@ LRESULT MainWindow::wndProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case IDC_CHK_COVERDIR: {
                     bool on = SendMessageW(chkCoverDir_, BM_GETCHECK, 0, 0) ==
                               BST_CHECKED;
-                    cfg_.cfg.routing.coverAppDirAlways = on;
-                    std::string cerr;
-                    saveConfig(cfg_, &cerr);
-                    if (engine_ && engine_->connected()) engine_->sendReload();
+                    auto next = cfg_;
+                    next.cfg.routing.coverAppDirAlways = on;
+                    if (!commitConfig(std::move(next)))
+                        CheckDlgButton(hwnd_, IDC_CHK_COVERDIR, cfg_.cfg.routing.coverAppDirAlways ? BST_CHECKED : BST_UNCHECKED);
                     return 0;
                 }
                 case IDC_CHK_DNSCLEAN: {
                     bool on = SendMessageW(chkDnsClean_, BM_GETCHECK, 0, 0) ==
                               BST_CHECKED;
-                    cfg_.cfg.routing.dnsCleanup = on;
-                    std::string cerr;
-                    saveConfig(cfg_, &cerr);
-                    if (engine_ && engine_->connected()) engine_->sendReload();
+                    auto next = cfg_;
+                    next.cfg.routing.dnsCleanup = on;
+                    if (!commitConfig(std::move(next)))
+                        CheckDlgButton(hwnd_, IDC_CHK_DNSCLEAN, cfg_.cfg.routing.dnsCleanup ? BST_CHECKED : BST_UNCHECKED);
                     return 0;
                 }
                 case IDC_COMBO_REGION:

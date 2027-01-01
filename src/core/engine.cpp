@@ -75,6 +75,10 @@ std::shared_ptr<const Engine::Runtime> Engine::runtime() const {
 
 uint16_t Engine::resolveDefaultSocksPort(const Config& cfg) {
     const uint16_t configured = static_cast<uint16_t>(cfg.proxy.port);
+    // Discovery supplies only anonymous 127.0.0.1 listeners. Never move
+    // credentials or a different loopback address to a discovered port.
+    if (cfg.proxy.host != "127.0.0.1" || !cfg.proxy.username.empty() ||
+        !cfg.proxy.passwordEnc.empty()) return configured;
     // The configured port is live: the user's explicit choice is authoritative.
     if (configured != 0 && hasLoopbackListener(configured)) return configured;
     // Manual mode (discovery disabled): never second-guess the config.
@@ -119,15 +123,26 @@ uint16_t Engine::resolveDefaultSocksPort(const Config& cfg) {
     return configured;
 }
 
-void Engine::rebuildOutlets(const Config& cfg) {
+void Engine::rebuildOutlets(const Config& requested) {
+    // A discovery scan and a reload can finish in either order. Serialize
+    // publication and use the newest config, even for an older scan.
+    std::lock_guard<std::mutex> rebuildLk(rebuildMu_);
+    const auto current = runtime();
+    const auto& cfg = current ? current->cfg : requested;
     auto rt = std::make_shared<OutletRuntime>();
     auto defaultIp = parseIpv4(cfg.proxy.host);
     const uint16_t defPort = resolveDefaultSocksPort(cfg);
-    RelayParams def;
-    def.proxy = net::Endpoint4{defaultIp.value_or(0x7F000001), defPort};
+    // All outlets share the configured deadlines, never their credentials.
+    const auto makeParams = [&cfg](net::Endpoint4 proxy) {
+        RelayParams params;
+        params.proxy = proxy;
+        params.connectTimeoutMs = cfg.proxy.connectTimeoutMs;
+        params.pumpTimeoutMs = cfg.proxy.ioTimeoutMs;
+        return params;
+    };
+    auto def = makeParams({defaultIp.value_or(0x7F000001), defPort});
     def.username = cfg.proxy.username;
     def.password = cfg.plainPassword();
-    def.connectTimeoutMs = cfg.proxy.connectTimeoutMs;
     rt->params[kDefaultOutletId] = def;
     rt->defaultSocksPort = defPort;
     if (defPort != static_cast<uint16_t>(cfg.proxy.port)) {
@@ -146,9 +161,7 @@ void Engine::rebuildOutlets(const Config& cfg) {
     }
     for (const auto& o : cfg.outlets) {
         auto ip = parseIpv4(o.host);
-        RelayParams p;
-        p.proxy = net::Endpoint4{ip.value_or(0x7F000001),
-                                 static_cast<uint16_t>(o.port)};
+        auto p = makeParams({ip.value_or(0x7F000001), static_cast<uint16_t>(o.port)});
         p.username = o.username;
         p.password = [&o]() -> std::string {
             if (o.passwordEnc.empty()) return {};
@@ -156,7 +169,6 @@ void Engine::rebuildOutlets(const Config& cfg) {
             std::string plain = crypto::unprotectFromBase64(o.passwordEnc, &ok);
             return ok ? plain : std::string();
         }();
-        p.connectTimeoutMs = cfg.proxy.connectTimeoutMs;
         rt->params[o.id] = p;
         rt->names[o.id] = o.name.empty() ? (o.host + ":" + std::to_string(o.port))
                                          : o.name;
@@ -180,10 +192,7 @@ void Engine::rebuildOutlets(const Config& cfg) {
             // in and out as the default egress auto-followed ports
             // (measured: activating the default row spawned a CFW row,
             // activating CFW deleted it again — read as "大乱套").
-            RelayParams p;
-            p.proxy = net::Endpoint4{0x7F000001, d.kernel.socksPort};
-            p.connectTimeoutMs = cfg.proxy.connectTimeoutMs;
-            rt->params[d.kernel.id] = p;
+            rt->params[d.kernel.id] = makeParams({0x7F000001, d.kernel.socksPort});
             rt->names[d.kernel.id] = d.kernel.procName;
             if (cfg.routing.autoOutletId != d.kernel.id) {
                 rt->disabled.insert(d.kernel.id);
@@ -205,6 +214,37 @@ std::string Engine::resolveRuleOutlet(const std::string& ruleOutlet) const {
     return kDefaultOutletId;
 }
 
+bool Engine::initialOutletPending(const std::string& id) const {
+    if (!initialDiscoveryPending_.load() || !id.starts_with("auto-")) return false;
+    const auto rt = runtime();
+    if (!rt || id != rt->cfg.routing.autoOutletId) return false;
+    // A manual outlet can also have an auto- prefixed ID. It is already
+    // configured, and disabled/manual bindings keep their normal fallback.
+    return std::none_of(rt->cfg.outlets.begin(), rt->cfg.outlets.end(),
+                        [&](const Outlet& o) { return o.id == id; });
+}
+
+bool Engine::awaitInitialOutlet(const std::string& id, RelayParams& params, std::stop_token stop) {
+    std::unique_lock lk(initialDiscoveryMu_);
+    const auto budget = std::chrono::milliseconds(params.connectTimeoutMs);
+    if (!initialDiscoveryCv_.wait_for(lk, stop, budget, [this] {
+            return !initialDiscoveryPending_.load();
+        }) || stop.stop_requested() || stopping_.load()) return false;
+    lk.unlock();
+    // Only a completed scan can distinguish an offline kernel (normal
+    // default fallback) from a selected kernel whose port is still unknown.
+    params = outletParams(id);
+    return true;
+}
+
+void Engine::finishInitialDiscovery() {
+    {
+        std::lock_guard<std::mutex> lk(initialDiscoveryMu_);
+        if (!initialDiscoveryPending_.exchange(false)) return;
+    }
+    initialDiscoveryCv_.notify_all();
+}
+
 bool Engine::outletEnabled(const std::string& id) const {
     auto rt = outlets_.load();
     if (!rt || id == kDefaultOutletId) return true;
@@ -221,71 +261,61 @@ RelayParams Engine::outletParams(const std::string& id) const {
     return it->second;
 }
 
+bool Engine::usesDefaultOutlet(const std::string& id) const {
+    if (id == kDefaultOutletId) return true;
+    if (initialOutletPending(id)) return false;
+    const auto outlets = outlets_.load();
+    return !outlets || !outlets->params.count(id) || outlets->disabled.count(id);
+}
+
 bool Engine::outletHealthy(const std::string& id) const {
-    std::string key = outletEnabled(id) ? id : std::string(kDefaultOutletId);
+    // A pending/just-published kernel has no monitor yet. Its traffic must
+    // not go direct or get dropped because the unrelated default is down.
+    const std::string key = usesDefaultOutlet(id) ? kDefaultOutletId : id;
     std::lock_guard<std::mutex> lk(const_cast<Engine*>(this)->healthMu_);
     auto it = healthMonitors_.find(key);
-    if (it == healthMonitors_.end()) {
-        it = healthMonitors_.find(kDefaultOutletId);
-    }
     return it == healthMonitors_.end() ? true : it->second->healthy();
 }
 
-void Engine::rebuildHealthMonitors(const Config& cfg) {
+void Engine::rebuildHealthMonitors(const Config& requested) {
     if (stopping_.load()) return;  // shutdown owns the monitor set now
     std::lock_guard<std::mutex> rebuildLk(rebuildMu_);
-    // Resolved once, before the discovery loop (resolveDefaultSocksPort takes
-    // discMu_ — nesting it inside the loop below would deadlock).
-    const uint16_t defPort = resolveDefaultSocksPort(cfg);
-    std::vector<std::pair<std::string, HealthMonitor::Params>> plan;
-    {
-        auto ip = parseIpv4(cfg.proxy.host);
-        HealthMonitor::Params hp;
-        hp.proxy = net::Endpoint4{ip.value_or(0x7F000001), defPort};
-        hp.username = cfg.proxy.username;
-        hp.password = cfg.plainPassword();
-        hp.dst = healthProbeDst_;
+    if (stopping_.load()) return;  // stop may have won the rebuild lock
+    // A discovery rebuild can have waited behind a newer configuration.
+    const auto current = runtime();
+    const auto& cfg = current ? current->cfg : requested;
+    // Probe the same endpoint as the relay, without re-resolving a port
+    // or decrypting credentials a second time.
+    const auto outlets = outlets_.load();
+    if (!outlets) return;
+    std::map<std::string, HealthMonitor::Params> plan;
+    auto add = [&](const std::string& id) {
+        auto it = outlets->params.find(id);
+        if (it == outlets->params.end()) return;
+        const auto& outlet = it->second;
+        auto& hp = plan[id];
+        hp.proxy = outlet.proxy;
+        if (id != kDefaultOutletId || (hp.proxy.port == cfg.proxy.port &&
+            hp.proxy.ip == parseIpv4(cfg.proxy.host).value_or(0))) {
+            hp.username = outlet.username;
+            hp.password = outlet.password;
+        }
         hp.intervalS = cfg.proxy.healthIntervalS;
         hp.timeoutMs = cfg.proxy.healthTimeoutMs;
         hp.failThreshold = cfg.proxy.healthFailThreshold;
-        plan.emplace_back(kDefaultOutletId, hp);
-    }
+    };
+    add(kDefaultOutletId);
     for (const auto& o : cfg.outlets) {
-        auto ip = parseIpv4(o.host);
-        HealthMonitor::Params hp;
-        hp.proxy = net::Endpoint4{ip.value_or(0x7F000001),
-                                  static_cast<uint16_t>(o.port)};
-        hp.username = o.username;
-        hp.password = [&o]() -> std::string {
-            if (o.passwordEnc.empty()) return {};
-            bool ok = false;
-            std::string plain = crypto::unprotectFromBase64(o.passwordEnc, &ok);
-            return ok ? plain : std::string();
-        }();
-        hp.dst = healthProbeDst_;
-        hp.intervalS = cfg.proxy.healthIntervalS;
-        hp.timeoutMs = cfg.proxy.healthTimeoutMs;
-        hp.failThreshold = cfg.proxy.healthFailThreshold;
-        plan.emplace_back(o.id, hp);
+        if (o.enabled) add(o.id);
     }
-    std::vector<DiscoveredKernel> aliveDiscovered;
     {
         std::lock_guard<std::mutex> lk(discMu_);
         for (const auto& kv : discovered_) {
             if (kv.second.alive && kv.second.kernel.socksPort != 0 &&
                 (kv.second.kernel.hasApi() || cfg.routing.autoOutletId == kv.first)) {
-                aliveDiscovered.push_back(kv.second.kernel);
+                add(kv.second.kernel.id);
             }
         }
-    }
-    for (const auto& d : aliveDiscovered) {
-        HealthMonitor::Params hp;
-        hp.proxy = net::Endpoint4{0x7F000001, d.socksPort};
-        hp.dst = healthProbeDst_;
-        hp.intervalS = cfg.proxy.healthIntervalS;
-        hp.timeoutMs = cfg.proxy.healthTimeoutMs;
-        hp.failThreshold = cfg.proxy.healthFailThreshold;
-        plan.emplace_back(d.id, hp);
     }
     // Stop the old set first (joins their threads), then start the new set.
     std::map<std::string, std::unique_ptr<HealthMonitor>> fresh;
@@ -297,7 +327,12 @@ void Engine::rebuildHealthMonitors(const Config& cfg) {
     fresh.clear();
     {
         std::lock_guard<std::mutex> lk(healthMu_);
+        if (healthProbeUrl_ != cfg.nodeMonitor.delayUrl) {
+            healthProbeUrl_ = cfg.nodeMonitor.delayUrl;
+            if (!healthProbePinned_) healthProbeDst_ = {};
+        }
         for (auto& p : plan) {
+            p.second.dst = healthProbeDst_;
             auto mon = std::make_unique<HealthMonitor>();
             mon->start(p.second, [this, id = p.first](bool healthy,
                                                       const std::string& detail) {
@@ -315,10 +350,13 @@ bool Engine::start(const Config& cfg, std::string* err) {
     rt->matcher = RuleMatcher::compile(cfg, selfPath_);
     runtime_.store(rt);
 
+    dnsResetPending_.store(true);
+    restartRequired_.store(false);
     state_.store(EngineState::Starting);
     pushStatus();
 
     // 1) Relay must listen before the first SYN gets redirected to it.
+    initialDiscoveryPending_.store(kernelDiscoveryEnabled_.load());
     rebuildOutlets(cfg);
     RelayParams rp = outletParams(kDefaultOutletId);
     rp.maxSessions = static_cast<size_t>(cfg.advanced.maxSessions);
@@ -341,12 +379,21 @@ bool Engine::start(const Config& cfg, std::string* err) {
                            t.origDst = net::Endpoint4{entry->origDstIp, entry->origDstPort};
                            t.origSource = net::Endpoint4{entry->appIp, entry->appPort};
                            t.originalPid = entry->pid;
-                           // A discovery/config reload may publish another
-                           // outlet table between individual field reads.
-                           const auto outlet = outletParams(entry->outletId);
-                           t.proxy = outlet.proxy;
-                           t.username = outlet.username;
-                           t.password = outlet.password;
+                           if (!entry->dnsBridge && initialOutletPending(entry->outletId)) {
+                               // Do not pin the default endpoint while the first scan
+                               // is still identifying the selected kernel. Keep the
+                               // accepted socket, not the accept thread, waiting.
+                               t.awaitOutlet = [this, id = entry->outletId](
+                                       RelayParams& params, std::stop_token stop) {
+                                   return awaitInitialOutlet(id, params, stop);
+                               };
+                           } else {
+                               // Resolve endpoint and credentials from the same table.
+                               const auto outlet = outletParams(entry->outletId);
+                               t.proxy = outlet.proxy;
+                               t.username = outlet.username;
+                               t.password = outlet.password;
+                           }
                             t.ruleId = entry->ruleId;
                             t.outletId = entry->outletId;
                             t.sink = entry;
@@ -403,23 +450,23 @@ bool Engine::start(const Config& cfg, std::string* err) {
         return false;
     }
 
-    // 3) Health monitors (per outlet).
+    // 3) A reused engine must allow health monitors to start again.
+    stopping_.store(false);
     rebuildHealthMonitors(cfg);
 
     // 4) Pumps.
-    stopping_.store(false);
     tcpPumpIters_.store(0);
     tcpPumpExited_.store(false);
     enabled_.store(true);
     degradedDrained_.store(false);
     socketThread_ = std::thread([this] { socketPump(); });
     tcpThread_ = std::thread([this] { tcpPump(); });
+    udpPumpRunning_ = needUdp;
+    tcp6PumpRunning_ = needTcp6;
     if (needUdp) {
-        udpPumpRunning_ = true;
         udpThread_ = std::thread([this] { udpPump(); });
     }
     if (needTcp6) {
-        tcp6PumpRunning_ = true;
         tcp6Thread_ = std::thread([this] { tcp6Pump(); });
     }
     dnsPumpRunning_ = true;
@@ -515,9 +562,11 @@ bool Engine::start(const Config& cfg, std::string* err) {
     nodeThread_ = std::thread([this] { nodeMonitorPump(); });
     timerThread_ = std::thread([this] { timerPump(); });
 
-    state_.store(EngineState::Running);
+    // The first health probe can already have reported a failure.
+    auto starting = EngineState::Starting;
+    state_.compare_exchange_strong(starting, EngineState::Running);
     pushStatus();
-    log::ifmt("engine started: relay=127.0.0.1:{} proxy={}:{} rules={}",
+    log::ifmt("engine started: relay_port={} proxy={}:{} rules={}",
               relayPort_, cfg.proxy.host, cfg.proxy.port, cfg.rules.size());
     return true;
 }
@@ -535,6 +584,7 @@ void Engine::stop() {
     nat_.clear();
 
     stopping_.store(true);
+    finishInitialDiscovery();
     {
         std::lock_guard<std::mutex> lk(subRefreshRunMu_);
         subRefreshWorker_.request_stop();
@@ -602,9 +652,40 @@ void Engine::reloadConfig(const Config& cfg) {
     RelayParams rp = outletParams(kDefaultOutletId);
     rp.maxSessions = static_cast<size_t>(cfg.advanced.maxSessions);
     relay_.updateParams(rp);
+    if (previous) {
+        const auto& old = previous->cfg;
+        const auto& api = cfg.proxy.clashApi;
+        const auto& prevApi = old.proxy.clashApi;
+        const bool sameOutlets = std::equal(
+            old.outlets.begin(), old.outlets.end(), cfg.outlets.begin(), cfg.outlets.end(),
+            [](const Outlet& a, const Outlet& b) {
+                return a.id == b.id && a.enabled == b.enabled && a.host == b.host &&
+                       a.port == b.port && a.username == b.username && a.passwordEnc == b.passwordEnc;
+            });
+        if (!sameOutlets || old.routing.dnsServers != cfg.routing.dnsServers ||
+            old.routing.dnsCleanup != cfg.routing.dnsCleanup ||
+            old.routing.autoOutletId != cfg.routing.autoOutletId ||
+            old.proxy.host != cfg.proxy.host || old.proxy.port != cfg.proxy.port ||
+            old.proxy.username != cfg.proxy.username || old.proxy.passwordEnc != cfg.proxy.passwordEnc ||
+            api.host != prevApi.host || api.port != prevApi.port ||
+            api.secretEnc != prevApi.secretEnc || api.secretPlain != prevApi.secretPlain) {
+            dnsResetPending_.store(true);
+        }
+    }
     rebuildHealthMonitors(cfg);
 
-    if (static_cast<uint16_t>(cfg.relay.port) != relayPort_) {
+    // Re-evaluate pending deadlines after the new outlets are ready. A
+    // configuration wake is not a request to probe or switch a node.
+    if (previous && nodeWakeEvent_ &&
+        (previous->cfg.nodeMonitor.intervalS != cfg.nodeMonitor.intervalS ||
+         previous->cfg.subscription.autoRefresh != cfg.subscription.autoRefresh ||
+         previous->cfg.subscription.startDelayMin != cfg.subscription.startDelayMin ||
+         previous->cfg.subscription.intervalHours != cfg.subscription.intervalHours)) {
+        SetEvent(nodeWakeEvent_);
+    }
+
+    const bool portChanged = static_cast<uint16_t>(cfg.relay.port) != relayPort_;
+    if (portChanged) {
         log::w("relay port change requires engine restart; keeping current port");
     }
     // The UDP/TCP6 divert handles are opened at start() only; a reload that
@@ -614,7 +695,10 @@ void Engine::reloadConfig(const Config& cfg) {
                             RuleMatcher::hasEnabledBlockRule(cfg);
     const bool needTcp6Now = cfg.routing.blockIpv6ForRules ||
                              RuleMatcher::hasEnabledBlockRule(cfg);
-    if (needUdpNow != udpPumpRunning_ || needTcp6Now != tcp6PumpRunning_) {
+    const bool missingHandle = (needUdpNow && !udpPumpRunning_) ||
+                               (needTcp6Now && !tcp6PumpRunning_);
+    restartRequired_.store(portChanged || missingHandle);
+    if (missingHandle) {
         log::w("UDP/TCP6 blocking mode changed by reload; restart the engine to apply");
     }
     // The DNS pump is always present for passive name correlation. Both
@@ -751,6 +835,7 @@ void Engine::refreshSubscription(bool scheduled) {
     // configs that already contain auto_refresh=true.
     auto rt = runtime();
     if (!rt) return;
+    if (scheduled && !rt->cfg.subscription.autoRefresh) return;
     auto setMsg = [this](const std::string& m) {
         std::lock_guard<std::mutex> lk(subRefreshMu_);
         subRefreshMsg_ = m;
@@ -882,6 +967,13 @@ void Engine::refreshSubscription(bool scheduled) {
         if (!cfetched) {
             cfwStatus = "CFW 拉取失败: " + cerr;
         } else {
+            const auto current = runtime();
+            if (scheduled && (!current || !current->cfg.subscription.autoRefresh ||
+                              current->cfg.routing.autoOutletId != rt->cfg.routing.autoOutletId)) {
+                setMsg("error: 自动更新已关闭或所选内核已更改，未写入订阅");
+                pushStatus();
+                return;
+            }
             std::string cprof;
             if (!subscription::loadTextFile(cfw->path, cprof, &cerr)) {
                 cfwStatus = "CFW profile 读取失败: " + cerr;
@@ -987,51 +1079,43 @@ void Engine::nodeMonitorPump() {
     // First round + first kernel scan run immediately: the GUI shows real
     // node data within seconds of start instead of an empty "...".
     requestNodeSwitchRound("", false);
-    // First scheduled subscription refresh: start-delay grace after the
-    // kernels are adopted (a rebooted machine with a stale config is the
-    // classic case this catches).
-    {
-        auto rt0 = runtime();
-        const int delayMin =
-            rt0 ? rt0->cfg.subscription.startDelayMin : 10;
-        nextAutoSubRefreshMs_.store(nowMs() +
-                                    static_cast<int64_t>(delayMin) * 60000);
-    }
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
+    std::optional<Clock::time_point> lastRefresh;
     if (kernelDiscoveryEnabled_.load()) {
         try {
             adoptDiscoveries(DiscoveryMode::Full);
             fullScanCountdown_ = 10;
-            pushStatus(); // discovery remains visible when automatic switching is disabled
         } catch (const std::exception& e) {
             log::ef("kernel discovery crashed: {}", e.what());
         } catch (...) {
             log::ef("kernel discovery crashed: unknown exception");
         }
     }
+    // A failed scan cannot confirm an outlet is missing. Use the existing
+    // rate-limited Quick retry rather than exposing the default to waiters.
+    if (initialDiscoveryPending_.load()) portHealRequested_.store(true);
+    auto monitorAnchor = Clock::now();
     while (!stopping_.load()) {
         auto rt = runtime();
-        int intervalS = rt ? rt->cfg.nodeMonitor.intervalS : 60;
-        // Scheduled subscription refresh (see SubscriptionSettings): keeps
-        // configs fresh enough that the tunnel-retry path always has live
-        // nodes to ride — the provider's own node IPs are whitelisted
-        // unconditionally, so a fresh config makes the IP whitelist moot.
-        // Runs on this pump (serial with monitor rounds; a refresh blocks
-        // this thread for seconds at most once per interval).
+        const auto monitorDue = monitorAnchor +
+            std::chrono::seconds(rt ? rt->cfg.nodeMonitor.intervalS : 60);
+        auto wakeDue = monitorDue;
+        // Recompute from the original anchors on reload. Zero interval keeps
+        // the first, start-delayed refresh but schedules no repeats.
         if (rt && rt->cfg.subscription.autoRefresh) {
-            const int64_t now = nowMs();
-            const int64_t intervalMs = rt->cfg.subscription.intervalHours > 0
-                ? static_cast<int64_t>(rt->cfg.subscription.intervalHours) * 3600 * 1000
-                : 0;
-            if (now >= nextAutoSubRefreshMs_.load()) {
-                log::ifmt("subscription refresh: scheduled auto-refresh firing");
-                refreshSubscription(true);
-                if (intervalMs > 0) {
-                    nextAutoSubRefreshMs_.store(nowMs() + intervalMs);
-                } else {
-                    // interval 0: only the start-delayed refresh ever ran.
-                    nextAutoSubRefreshMs_.store(
-                        std::numeric_limits<int64_t>::max() / 2);
+            const auto& sub = rt->cfg.subscription;
+            if (!lastRefresh || sub.intervalHours > 0) {
+                const auto refreshDue = lastRefresh
+                    ? *lastRefresh + std::chrono::hours(sub.intervalHours)
+                    : started + std::chrono::minutes(sub.startDelayMin);
+                if (Clock::now() >= refreshDue) {
+                    log::ifmt("subscription refresh: scheduled auto-refresh firing");
+                    refreshSubscription(true);
+                    lastRefresh = Clock::now();
+                    continue;
                 }
+                wakeDue = std::min(wakeDue, refreshDue);
             }
         }
         // Port self-heal: the relay saw a connection-level egress failure
@@ -1057,10 +1141,12 @@ void Engine::nodeMonitorPump() {
             }
         }
         // Wake event lets the GUI's "测试并连接" trigger an immediate round.
-        DWORD wait = nodeWakeEvent_ ? WaitForSingleObject(nodeWakeEvent_, intervalS * 1000)
-                                    : WaitForSingleObject(nullptr, intervalS * 1000);
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            wakeDue - Clock::now()).count();
+        const DWORD wait = WaitForSingleObject(nodeWakeEvent_,
+            static_cast<DWORD>(std::max<int64_t>(0, remaining)));
         if (stopping_.load()) break;
-        bool periodic = (wait == WAIT_TIMEOUT);
+        const bool periodic = wait == WAIT_TIMEOUT && wakeDue == monitorDue;
         rt = runtime(); // preferences/automatic switch may have changed while waiting
 
         // Drain requested rounds (queued by the pipe thread). Fully async:
@@ -1132,7 +1218,7 @@ void Engine::nodeMonitorPump() {
             for (const auto& request : reqs) {
                 try {
                     if (request.outletId.empty()) {
-                        nodeMonitorRound();
+                        nodeMonitorRound(request.manual);
                     } else {
                         runNodeRoundFor(request.outletId, request.manual, request.requestId);
                     }
@@ -1173,13 +1259,16 @@ void Engine::nodeMonitorPump() {
                 log::ef("kernel discovery crashed: unknown exception");
             }
         }
+        if (periodic || !reqs.empty() || repairRequested) monitorAnchor = Clock::now();
         if (didWork) pushStatus();
     }
 }
 
-void Engine::nodeMonitorRound() {
+void Engine::nodeMonitorRound(bool explicitRequest) {
+    // Discovery can outlast a settings reload. Check the snapshot actually
+    // used for this round without changing explicit full-test preferences.
     auto rt = runtime();
-    if (!rt) return;
+    if (!rt || (!explicitRequest && !rt->cfg.nodeMonitor.enabled)) return;
     const Config& cfg = rt->cfg;
 
     // Carry the previous status over (like runNodeRoundFor does for manual
@@ -1339,6 +1428,16 @@ void Engine::runNodeRoundFor(const std::string& outletId, bool manual, const std
     if (!rt) return;
     const Config& cfg = rt->cfg;
 
+    if (!manual && !cfg.nodeMonitor.enabled) {
+        // The pump published "switching" before discovery. Undo it even
+        // when the user disabled recovery while that scan was in progress.
+        std::lock_guard<std::mutex> lk(nodeMu_);
+        if (auto it = nodeStatus_.find(outletId); it != nodeStatus_.end()) {
+            it->second.switching = false;
+        }
+        return;
+    }
+
     // Resolve the outlet's controller config (manual or discovered).
     ClashApiConfig api;
     bool found = false;
@@ -1456,7 +1555,7 @@ void Engine::adoptDiscoveries(DiscoveryMode mode) {
     // Adoption rebuilds outlets + health monitors; racing a shutdown's
     // monitor teardown would leave orphan monitor threads behind (and the
     // stop path must never wait on adoption's network probes).
-    std::lock_guard<std::mutex> scanLock(scanMu_);
+    std::unique_lock<std::mutex> scanLock(scanMu_);
     if (stopping_.load()) return;
     std::vector<DiscoveredKernel> found;
     found = discoveryScan_ ? discoveryScan_(mode)
@@ -1728,7 +1827,10 @@ void Engine::adoptDiscoveries(DiscoveryMode mode) {
     // Persist the IDs assigned above; numeric ports only live in this engine.
     // An empty scan must also remove endpoints from the old cache format.
     mergeDiscoveredIntoCache(found);
-    if (!changed) return;
+    if (!changed) {
+        finishInitialDiscovery();
+        return;
+    }
     auto rt = runtime();
     if (!rt) return;
     const Config& cfg = rt->cfg;
@@ -1736,6 +1838,8 @@ void Engine::adoptDiscoveries(DiscoveryMode mode) {
     // Refresh egress + health sets so (a) new kernels are routable and
     // health-checked, (b) gone kernels fall back to the default egress.
     rebuildOutlets(cfg);
+    // The table is ready. Joining old health probes can take much longer.
+    finishInitialDiscovery();
     rebuildHealthMonitors(cfg);
 
     // Keep the row set in sync: new kernels get a "检测中…" placeholder,
@@ -1777,6 +1881,10 @@ void Engine::adoptDiscoveries(DiscoveryMode mode) {
             }
         }
     }
+    // Publish the completed rows even if no health transition is due.
+    // In particular a first failure below the threshold has no callback.
+    scanLock.unlock();
+    if (!stopping_.load()) pushStatus();
 }
 
 json::Value Engine::kernelsJson() const {
@@ -2817,6 +2925,12 @@ void Engine::monitorOneOutlet(const Config& cfg, const std::string& outletId,
     }
     st.switching = false;  // the round ends with this store
     std::string swErr;
+    // Candidate probes may outlive an automatic-switch disable. Leave
+    // explicit tests available even when background switching is off.
+    if (!manualRound && nm.enabled) {
+        const auto current = runtime();
+        if (!current || !current->cfg.nodeMonitor.enabled) return;
+    }
     if (client.switchNode(group->name, chosen->selection, &swErr)) {
         if (chosen->selection != chosen->node) {
             std::string currentMode;
@@ -3037,7 +3151,7 @@ void Engine::handleTcp6Packet(uint8_t* buf, size_t len) {
         }
     }
     auto rt = runtime();
-    if (rt && m && m->protocol == IPPROTO_TCP && !m->path.empty() &&
+    if (enabled_.load() && rt && m && m->protocol == IPPROTO_TCP && !m->path.empty() &&
         rt->matcher->isEnabledRuleProcess(m->path)) {
         if (tcp->Syn) {
             log::df("blocked IPv6 SYN :{} -> :{} owner={} (force IPv4 fallback)",
@@ -3064,7 +3178,8 @@ void Engine::dnsPump() {
 // hostile return path.
 bool dnsQueryOverSocks(const net::Endpoint4& proxy,
                        const net::Endpoint4& server, const std::string& name,
-                       std::vector<uint32_t>& ips) {
+                       std::vector<uint32_t>& ips,
+                       const std::string& username = {}, const std::string& password = {}) {
     ips.clear();
     // Build a plain A query (id 0x1234, RD, one question).
     std::vector<uint8_t> q(12, 0);
@@ -3091,7 +3206,7 @@ bool dnsQueryOverSocks(const net::Endpoint4& proxy,
 
     SOCKET s = INVALID_SOCKET;
     std::string err;
-    if (!Socks5Client::connect(proxy, "", "", server, 2500, s, &err)) {
+    if (!Socks5Client::connect(proxy, username, password, server, 2500, s, &err)) {
         return false;
     }
     std::vector<uint8_t> wire;
@@ -3181,14 +3296,45 @@ std::vector<net::Endpoint4> Engine::dnsServersForKernel(const std::string& id) {
 }
 
 void Engine::maybeResolveHealthProbeDst(const Config& cfg) {
-    if (healthProbeDst_.ip != 0 || healthProbeDst_.port != 0) return;
-    // The delay URL host (user-configurable) — no hard-coded IPs.
+    {
+        std::lock_guard<std::mutex> lk(healthMu_);
+        if (healthProbeDst_.ip || healthProbeUrl_ != cfg.nodeMonitor.delayUrl) return;
+    }
+    // Never hold healthMu_ across a DNS lookup. A concurrent reload can
+    // replace both the probe URL and the monitors during that lookup.
     std::string host = cfg.nodeMonitor.delayUrl;
     size_t p = host.find("://");
     if (p != std::string::npos) host = host.substr(p + 3);
-    size_t sl = host.find('/');
-    if (sl != std::string::npos) host = host.substr(0, sl);
+    size_t sl = host.find_first_of("/?#");
+    if (sl != std::string::npos) host.resize(sl);
+    if (host.find('@') != std::string::npos) return;
+    // Keep the historical HTTPS connectivity check unless a specific
+    // probe port was requested. A port must never become part of a QNAME.
+    uint16_t port = 443;
+    if (const auto colon = host.find(':'); colon != std::string::npos) {
+        const auto digits = host.substr(colon + 1);
+        if (digits.empty() || digits.size() > 5 ||
+            digits.find_first_not_of("0123456789") != std::string::npos) return;
+        const auto value = std::strtol(digits.c_str(), nullptr, 10);
+        if (value < 1 || value > 65535) return;
+        port = static_cast<uint16_t>(value);
+        host.resize(colon);
+    }
     if (host.empty()) return;
+    auto publish = [&](uint32_t ip) {
+        if (!ip) return;
+        std::lock_guard<std::mutex> lk(healthMu_);
+        const auto current = runtime();
+        if (!current || stopping_.load() || healthProbePinned_ ||
+            current->cfg.nodeMonitor.delayUrl != cfg.nodeMonitor.delayUrl ||
+            healthProbeUrl_ != cfg.nodeMonitor.delayUrl) return;
+        healthProbeDst_ = {ip, port};
+        for (auto& kv : healthMonitors_) kv.second->updateProbeTarget(healthProbeDst_);
+    };
+    if (auto ip = parseIpv4(host)) {
+        publish(*ip);
+        return;
+    }
     // The tunnel to resolve through: the default egress's SOCKS.
     auto ort = outlets_.load();
     if (!ort) return;
@@ -3222,27 +3368,27 @@ void Engine::maybeResolveHealthProbeDst(const Config& cfg) {
             }
         }
     }
-    if (kid.empty()) return;
+    const bool configured = proxy.port == cfg.proxy.port &&
+        proxy.ip == parseIpv4(cfg.proxy.host).value_or(0);
+    const std::string noAuth;
+    const auto& user = configured ? it->second.username : noAuth;
+    const auto& password = configured ? it->second.password : noAuth;
     std::vector<uint32_t> ips;
     // Configured servers first (same poisoned-leg rationale as
     // resolveViaSocksTcpDns), then the auto-detected ones.
     for (const auto& s : cfg.routing.dnsServers) {
         if (auto ep = parseDnsServerEntry(s)) {
-            if (dnsQueryOverSocks(proxy, *ep, host, ips) && !ips.empty()) {
+            if (dnsQueryOverSocks(proxy, *ep, host, ips, user, password) && !ips.empty()) {
                 break;
             }
         }
     }
-    if (ips.empty()) {
+    if (ips.empty() && !kid.empty()) {
         for (const auto& server : dnsServersForKernel(kid)) {
-            if (dnsQueryOverSocks(proxy, server, host, ips) && !ips.empty()) break;
+            if (dnsQueryOverSocks(proxy, server, host, ips, user, password) && !ips.empty()) break;
         }
     }
-    if (!ips.empty()) {
-        healthProbeDst_ = net::Endpoint4{ips[0], 443};
-        log::ifmt("health probe target auto-detected: {} -> {}", host,
-                  ips[0]);
-    }
+    if (!ips.empty()) publish(ips[0]);
 }
 
 bool Engine::resolveViaSocksTcpDns(const std::string& name,
@@ -3284,13 +3430,29 @@ bool Engine::resolveViaSocksTcpDns(const std::string& name,
     // with Facebook IPs; 8.8.8.8 through the same node was clean). The
     // config value lives in the user's own config.json — empty = pure
     // auto-detection.
-    std::vector<net::Endpoint4> preferred;
+    std::vector<net::Endpoint4> preferred, dohServers;
     if (auto rt2 = runtime()) {
         for (const auto& s : rt2->cfg.routing.dnsServers) {
-            if (auto ep = parseDnsServerEntry(s)) preferred.push_back(*ep);
+            if (auto ep = parseDnsServerEntry(s)) {
+                preferred.push_back(*ep);
+                // An explicit ip:port is a TCP DNS endpoint, not an
+                // instruction to contact HTTPS on that IP's port 443.
+                if (s.find(':') == std::string::npos) dohServers.push_back(*ep);
+            }
         }
     }
+    // A manual SOCKS listener needs no controller. Match credentials by
+    // exact endpoint only and never offer them to a different kernel.
+    const auto active = outletParams(resolveRuleOutlet(""));
+    if (!preferred.empty() && active.proxy.port &&
+        (cands.empty() || !active.username.empty() || !active.password.empty() ||
+         active.proxy.ip != 0x7F000001)) {
+        cands.insert(cands.begin(), {"", active.proxy.port});
+    }
     for (const auto& [kid, socksPort] : cands) {
+        const auto proxy = kid.empty() ? active.proxy : net::Endpoint4{0x7F000001, socksPort};
+        const bool useAuth = proxy.ip == active.proxy.ip && proxy.port == active.proxy.port &&
+                             (!active.username.empty() || !active.password.empty());
         // DoH FIRST, via this kernel's HTTP-CONNECT (mixed) port: plain
         // TCP-53 answers get swapped wherever the return path crosses the
         // network intermediaries — even from 8.8.8.8, through transit nodes (measured
@@ -3298,9 +3460,9 @@ bool Engine::resolveViaSocksTcpDns(const std::string& name,
         // through the resolver's plain-53 path; the encrypted HTTPS body
         // cannot be injected). Only the USER-CONFIGURED servers are used as
         // DoH endpoints (data, not code — and tests never dial out).
-        if (!preferred.empty()) {
+        if (!dohServers.empty() && proxy.ip == 0x7F000001 && !useAuth) {
             bool dohOk = false;
-            for (const auto& server : preferred) {
+            for (const auto& server : dohServers) {
                 const int64_t remaining = deadline - nowMs();
                 if (remaining < 200) return false;  // budget spent: fallback
                 const int tmo = static_cast<int>(
@@ -3344,17 +3506,19 @@ bool Engine::resolveViaSocksTcpDns(const std::string& name,
         // Configured servers first, then every auto-detected server of
         // this kernel, until one answers.
         std::vector<net::Endpoint4> servers = preferred;
-        for (const auto& s : dnsServersForKernel(kid)) {
-            bool dup = false;
-            for (const auto& x : servers) {
-                if (x.ip == s.ip) dup = true;
+        if (!kid.empty()) {
+            for (const auto& s : dnsServersForKernel(kid)) {
+                const bool dup = std::any_of(servers.begin(), servers.end(),
+                    [&](const auto& x) { return x.ip == s.ip && x.port == s.port; });
+                if (!dup) servers.push_back(s);
             }
-            if (!dup) servers.push_back(s);
         }
+        const std::string noAuth;
         for (const auto& server : servers) {
             if (nowMs() >= deadline) return false;  // budget spent
-            if (dnsQueryOverSocks(net::Endpoint4{0x7F000001, socksPort}, server,
-                                  name, ips) &&
+            if (dnsQueryOverSocks(proxy, server, name, ips,
+                                  useAuth ? active.username : noAuth,
+                                  useAuth ? active.password : noAuth) &&
                 !ips.empty()) {
                 // Adopt the kernel that actually answered: the next
                 // resolution starts with it and the controller fallback
@@ -3386,6 +3550,20 @@ bool Engine::resolveCleanA(const std::string& name,
     if (source) source->clear();
     if (errOut) errOut->clear();
     std::lock_guard<std::mutex> serial(dnsResolveMu_);
+    // Do this here so RELOAD never waits on network I/O and a late reply
+    // cannot repopulate the new configuration's cache.
+    if (dnsResetPending_.exchange(false)) {
+        dnsApiKernelId_.clear();
+        dnsApiNoQuery_.clear();
+        dnsSocksDownUntil_.store(0);
+        dnsControllerDownUntil_.store(0);
+        {
+            std::lock_guard<std::mutex> lk(dnsServersMu_);
+            dnsServersCache_.clear();
+        }
+        std::lock_guard<std::mutex> lk(dnsCacheMu_);
+        dnsCache_.clear();
+    }
     auto rt = runtime();
     if (!rt || !rt->cfg.routing.dnsCleanup) return false;
 
@@ -3441,7 +3619,24 @@ bool Engine::resolveCleanA(const std::string& name,
             dnsApiSecret_ = chosen->second.kernel.apiSecret;
         }
     }
-    if (dnsApiPort_.load() == 0 && dnsApiPipe_.empty()) {
+    std::string err;
+    // PRIMARY: DoH (then TCP 53) through a live kernel's tunnel. This path
+    // owns a short cooldown separate from the controller fallback.
+    if ((!dnsApiKernelId_.empty() || !rt->cfg.routing.dnsServers.empty()) &&
+        dnsSocksDownUntil_.load() <= now) {
+        std::vector<uint32_t> tunnelIps;
+        if (resolveViaSocksTcpDns(name, tunnelIps, deadline) &&
+            !tunnelIps.empty()) {
+            ips = std::move(tunnelIps);
+            dnsSocksDownUntil_.store(0);
+        } else {
+            dnsSocksDownUntil_.store(now + 10000);
+            err = "tunneled resolver unavailable";
+        }
+    }
+    if (ips.empty() && dnsApiPort_.load() == 0 && dnsApiPipe_.empty() &&
+        !rt->cfg.proxy.clashApi.host.empty() && nowMs() < deadline &&
+        dnsControllerDownUntil_.load() <= now) {
         uint16_t port = static_cast<uint16_t>(rt->cfg.proxy.clashApi.port);
         if (port == 0) {
             bool needSecret = false;
@@ -3453,32 +3648,14 @@ bool Engine::resolveCleanA(const std::string& name,
         dnsApiPort_.store(port);
         dnsApiSecret_ = rt->cfg.proxy.clashApi.plainSecret();
     }
-    if (dnsApiPort_.load() == 0 && dnsApiPipe_.empty()) {
-        if (errOut) *errOut = "no live DNS controller";
-        return false;
-    }
-
-    std::string err;
-    // PRIMARY: DoH (then TCP 53) through a live kernel's tunnel. This path
-    // owns a short cooldown separate from the controller fallback.
-    if (!dnsApiKernelId_.empty() && dnsSocksDownUntil_.load() <= now) {
-        std::vector<uint32_t> tunnelIps;
-        if (resolveViaSocksTcpDns(name, tunnelIps, deadline) &&
-            !tunnelIps.empty()) {
-            ips = std::move(tunnelIps);
-            dnsSocksDownUntil_.store(0);
-        } else {
-            dnsSocksDownUntil_.store(now + 10000);
-            err = "tunneled resolver unavailable";
-        }
-    }
     // SECONDARY: controller /dns/query, skipped for cores proven not to
     // implement it. Its cooldown never gates the primary tunnel path.
     if (ips.empty() && (dnsApiPort_.load() != 0 || !dnsApiPipe_.empty()) && nowMs() < deadline &&
         dnsControllerDownUntil_.load() <= now &&
         (dnsApiKernelId_.empty() ||
          dnsApiNoQuery_.count(dnsApiKernelId_) == 0)) {
-        ClashApiClient client(rt->cfg.proxy.clashApi.host, dnsApiPort_.load(),
+        ClashApiClient client(dnsApiKernelId_.empty() ? rt->cfg.proxy.clashApi.host : "127.0.0.1",
+                              dnsApiPort_.load(),
                               dnsApiSecret_, dnsApiPipe_, dnsApiPipePid_);
         const int64_t remaining = deadline - nowMs();
         const int timeoutMs = static_cast<int>(
@@ -3823,7 +4000,7 @@ void Engine::timerPump() {
         // NAT expiry / finished-flow cleanup.
         NatSweepConfig sc;
         sc.synTimeoutMs = rt->cfg.advanced.synWaitS * 1000;
-        sc.idleTimeoutMs = rt->cfg.advanced.natIdleTimeoutS * 1000;
+        sc.idleTimeoutMs = rt->cfg.advanced.natIdleTimeoutS * 1000LL;
         for (const auto& e : nat_.sweep(now, sc)) {
             stats_.connClosed(e->ruleId);
             stats_.get(e->ruleId)->bytesUp.fetch_add(e->bytesUp.load());
@@ -3840,11 +4017,14 @@ void Engine::timerPump() {
             now - degradedSinceMs_.load() > 10000) {
             degradedDrained_.store(true);
             for (const auto& e : nat_.snapshot()) {
+                // Default proxy health says nothing about a separate
+                // outlet or the local TCP DNS bridge.
+                if (e->dnsBridge || !usesDefaultOutlet(e->outletId)) continue;
                 sendTeardownRst(e);
                 nat_.remove(e->appIp, e->appPort);
                 stats_.connClosed(e->ruleId);
             }
-            log::w("proxy still unreachable: remaining redirected flows torn down (fail-open)");
+            log::w("default proxy still unreachable: default flows torn down");
         }
 
         // Skip the per-second STATS build/push entirely when nobody is
@@ -3957,6 +4137,10 @@ void Engine::handleTcpPacket(uint8_t* buf, size_t len, const PacketMeta& meta) {
 
     // ---- new flow -------------------------------------------------------------
     if (p.syn && !p.ackFlag) {
+        if (!enabled_.load()) {
+            device_->sendLastTcp(buf, len, false);
+            return;
+        }
         auto rt = runtime();
         auto owner = resolveOwner(p.srcIp, p.srcPort, p.dstIp, p.dstPort);
         if (!owner) {
@@ -4017,9 +4201,10 @@ void Engine::handleTcpPacket(uint8_t* buf, size_t len, const PacketMeta& meta) {
                 return;
             }
             if (relay_.activeSessions() >= rt->cfg.advanced.maxSessions) {
-                log::wf("session cap reached ({}); new connection goes direct",
-                        rt->cfg.advanced.maxSessions);
-                device_->sendLastTcp(buf, len, false);
+                log::wf("session cap reached ({}); fail_mode={}",
+                        rt->cfg.advanced.maxSessions, rt->cfg.failMode);
+                if (rt->cfg.failMode == "closed") stats_.connBlocked(decision.ruleId);
+                else device_->sendLastTcp(buf, len, false);
                 return;
             }
             nat_.create(p.srcIp, p.srcPort, p.dstIp, p.dstPort, decision.ruleId,
@@ -4077,7 +4262,7 @@ void Engine::handleUdpPacket(uint8_t* buf, size_t len) {
     }
     auto rt = runtime();
     auto m = socketMap_.find(srcIp, srcPort);
-    if (m && m->protocol == IPPROTO_UDP && !m->path.empty() &&
+    if (enabled_.load() && m && m->protocol == IPPROTO_UDP && !m->path.empty() &&
         rt->matcher->shouldBlockUdp(m->path, dstPort) && !isLoopbackIpv4(dstIp)) {
         log::df("blocked UDP {}:{} -> {}:{} ({} QUIC/UDP leak prevention)",
                 formatIpv4(srcIp), srcPort, formatIpv4(dstIp), dstPort,
@@ -4130,16 +4315,19 @@ void Engine::onProxyHealth(const std::string& outletId, bool healthy,
         if (healthy) {
             degradedSinceMs_.store(0);
             degradedDrained_.store(false);
-            if (state_.load() != EngineState::Running) {
-                state_.store(EngineState::Running);
+            auto expected = EngineState::Degraded;
+            if (state_.compare_exchange_strong(expected, EngineState::Running)) {
                 log::ifmt("proxy reachable again ({}); interception resumed", detail);
             }
         } else {
-            if (state_.load() == EngineState::Running) {
-                state_.store(EngineState::Degraded);
+            auto expected = EngineState::Running;
+            if (state_.compare_exchange_strong(expected, EngineState::Degraded) ||
+                (expected == EngineState::Starting &&
+                 state_.compare_exchange_strong(expected, EngineState::Degraded))) {
                 degradedSinceMs_.store(nowMs());
                 degradedDrained_.store(false);
-                log::wf("proxy unreachable ({}); new connections go direct (fail-open)", detail);
+                log::wf("default proxy unreachable ({}); fail_mode={}", detail,
+                        rt ? rt->cfg.failMode : "unknown");
             }
         }
     }
@@ -4156,6 +4344,7 @@ std::string Engine::buildStatusJson() const {
     j.set("type", "STATUS");
     j.set("state", engineStateName(state_.load()));
     j.set("enabled", enabled_.load());
+    j.set("restart_required", restartRequired_.load());
     j.set("effective_proxy", effectiveProxyJson());
     j.set("proxy_reachable", outletHealthy(kDefaultOutletId));
     {

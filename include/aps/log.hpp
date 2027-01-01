@@ -10,6 +10,8 @@
 #include <string>
 #include <string_view>
 
+namespace aps { struct LoggingSettings; }
+
 namespace aps::log {
 
 enum class Level { Debug = 0, Info = 1, Warn = 2, Error = 3 };
@@ -19,9 +21,12 @@ enum class Level { Debug = 0, Info = 1, Warn = 2, Error = 3 };
 // failure; logging then becomes a no-op sink (never crashes the engine).
 bool init(const std::wstring& dir, Level level, int maxFileMb, int maxFiles,
           const wchar_t* baseName = L"aps");
+bool init(const std::wstring& dir, const LoggingSettings& settings,
+          const wchar_t* baseName = L"aps");
 void shutdown();
 
-// Re-read thresholds (config reload).
+// Change thresholds without closing the active file or dropping writers.
+void configure(const LoggingSettings& settings);
 void setLevel(Level level);
 Level level();
 

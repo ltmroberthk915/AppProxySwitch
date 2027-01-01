@@ -87,11 +87,15 @@ public:
     }
     // Test seam: shrink the fresh-DNS-cache TTL (default 5 min).
     void setDnsTtlMsForTest(int64_t v) { dnsTtlMs_.store(v); }
-    // Test seam: redirect the health monitors' real-CONNECT probe to a
-    // LOCAL endpoint (default 1.1.1.1:443 — harness tests must never dial
-    // external hosts).
+    // Pin a local test listener, or allow lazy resolution with {0,0}.
     void setHealthProbeDstForTest(const net::Endpoint4& dst) {
+        std::lock_guard<std::mutex> lk(healthMu_);
+        healthProbePinned_ = dst.ip != 0;
         healthProbeDst_ = dst;
+        for (auto& kv : healthMonitors_) kv.second->updateProbeTarget(dst);
+    }
+    void resolveHealthProbeForTest() {
+        if (auto rt = runtime()) maybeResolveHealthProbeDst(rt->cfg);
     }
     // Test seam: redirect the DNS SOCKS resolver to a local TCP responder
     // (replaces the auto-detected per-kernel servers).
@@ -228,7 +232,7 @@ private:
         // transitive sub-group references).
         std::map<std::string, std::vector<std::string>> groupNodes;
     };
-    void nodeMonitorRound();                       // one probe/switch cycle
+    void nodeMonitorRound(bool explicitRequest = false);
     void runNodeRoundFor(const std::string& outletId, bool manual = true,
                          const std::string& requestId = "");
     void monitorOneOutlet(const Config& cfg, const std::string& outletId,
@@ -305,6 +309,10 @@ private:
     // reports the dead port explicitly).
     uint16_t resolveDefaultSocksPort(const Config& cfg);
     std::string resolveRuleOutlet(const std::string& ruleOutlet) const;
+    bool initialOutletPending(const std::string& id) const;
+    bool awaitInitialOutlet(const std::string& id, RelayParams& params, std::stop_token stop);
+    void finishInitialDiscovery();
+    bool usesDefaultOutlet(const std::string& id) const;
     void rebuildHealthMonitors(const Config& cfg);
 
     std::string buildStatusJson() const;
@@ -339,7 +347,10 @@ private:
     // host resolved through the tunnel (no hard-coded IPs). {0,0} until
     // resolved — the probe degrades to greeting-only meanwhile. Tests
     // point it at a local listener via setHealthProbeDstForTest.
+    // Protected by healthMu_ together with the live monitor set.
     net::Endpoint4 healthProbeDst_{0, 0};
+    std::string healthProbeUrl_;
+    bool healthProbePinned_ = false;
     void maybeResolveHealthProbeDst(const Config& cfg);
     // Serializes health-monitor set rebuilds. Three threads can rebuild
     // concurrently (pipe RELOAD, the config-file watcher, and the node pump
@@ -358,9 +369,6 @@ private:
     // TCP-pump liveness heartbeat (see timerPump's stall watchdog).
     std::atomic<uint64_t> tcpPumpIters_{0};
     std::atomic<bool> tcpPumpExited_{false};
-    // Next scheduled subscription refresh (see SubscriptionSettings);
-    // consumed by the node pump. Set at pump start to now+startDelayMin.
-    std::atomic<int64_t> nextAutoSubRefreshMs_{0};
     HANDLE nodeWakeEvent_ = nullptr;   // set by requestNodeSwitchRound()
     std::mutex nodeMu_;
     std::map<std::string, NodeStatus> nodeStatus_;
@@ -387,6 +395,9 @@ private:
     std::mutex discMu_;
     std::map<std::string, KernelEntry> discovered_;
     std::atomic<bool> kernelDiscoveryEnabled_{true};
+    std::atomic<bool> initialDiscoveryPending_{false};
+    std::mutex initialDiscoveryMu_;
+    std::condition_variable_any initialDiscoveryCv_;
     std::function<std::vector<DiscoveredKernel>()> kernelCacheLoader_;  // test seam
     // Subscription-refresh state (reported in STATUS as "sub_refresh").
     std::mutex subRefreshMu_;
@@ -423,6 +434,7 @@ private:
     uint16_t relayPort_ = 0;
     bool udpPumpRunning_ = false;
     bool tcp6PumpRunning_ = false;
+    std::atomic<bool> restartRequired_{false};
     bool dnsPumpRunning_ = false;
 
     // DNS cleanup state
@@ -440,6 +452,8 @@ private:
     // Keep selection/cooldown mutation single-threaded, preserving the old
     // dnsPump-only state machine exactly.
     std::mutex dnsResolveMu_;
+    // Consumed by the next serialized lookup, after any in-flight lookup.
+    std::atomic<bool> dnsResetPending_{true};
     // Auto-detected DNS servers per kernel id (from the kernel's own
     // config.yaml dns section, else the adapter's DNS). NO hard-coded
     // servers. Tests override via setDnsSocksDnsServerForTest.

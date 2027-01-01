@@ -10,8 +10,10 @@
 #include <fstream>
 #include <map>
 #include <mutex>
+#include <stdexcept>
 
 #include "aps/engine.hpp"
+#include "aps/time_util.hpp"
 #include "aps/clash_api.hpp"
 #include "aps/socks5_client.hpp"
 #include "aps/pump_watchdog.hpp"
@@ -969,6 +971,222 @@ APS_TEST(engine, fail_open_when_proxy_unreachable) {
     h.stop();
 }
 
+APS_TEST(engine, reload_reports_only_changes_requiring_missing_handles_or_new_port) {
+    Harness h;
+    auto c = h.makeConfig();
+    c.routing.blockIpv6ForRules = true;
+    c.routing.blockUdpForRules = false;
+    h.start(c);
+    auto pending = [&] {
+        return h.engine->statusJson().find("\"restart_required\":true") != std::string::npos;
+    };
+    EXPECT_FALSE(pending());
+    c.routing.blockIpv6ForRules = false;
+    h.engine->reloadConfig(c);
+    EXPECT_FALSE(pending());
+    c.routing.blockUdpForRules = true;
+    h.engine->reloadConfig(c);
+    EXPECT_TRUE(pending());
+    c.routing.blockUdpForRules = false;
+    c.routing.blockIpv6ForRules = true;
+    h.engine->reloadConfig(c);
+    EXPECT_FALSE(pending());
+    const auto original = c.relay.port;
+    c.relay.port = original == 60000 ? 60001 : 60000;
+    h.engine->reloadConfig(c);
+    EXPECT_TRUE(pending());
+    c.relay.port = original;
+    h.engine->reloadConfig(c);
+    EXPECT_FALSE(pending());
+    h.stop();
+}
+
+APS_TEST(engine, config_audit_ipv6_switch_is_per_rule_even_with_block_handle) {
+    Harness h;
+    auto c = h.makeConfig();
+    c.routing.blockIpv6ForRules = false;
+    Rule blocked;
+    blocked.id = "blocked";
+    blocked.path = "C:\\Other\\other.exe";
+    blocked.action = "block";
+    c.rules.push_back(blocked);
+    h.start(c);
+    h.pushConnectEvent6(51101, 200);
+    h.pushConnectEvent6(51102, 100);
+    h.device->pushTcp6(buildTcp6Packet(51101, 443, 0x02, 1));
+    h.device->pushTcp6(buildTcp6Packet(51102, 443, 0x02, 1));
+    for (int i = 0; i < 100 && !h.device->sentTcp6Count(); ++i) Sleep(10);
+    EXPECT_EQ(h.device->sentTcp6Count(), 1u);
+    c.routing.blockIpv6ForRules = true;
+    h.engine->reloadConfig(c);
+    h.device->pushTcp6(buildTcp6Packet(51102, 443, 0x02, 2));
+    h.pushConnectEvent6(51103, 300);
+    h.device->pushTcp6(buildTcp6Packet(51103, 443, 0x02, 3));
+    for (int i = 0; i < 100 && h.device->sentTcp6Count() < 2; ++i) Sleep(10);
+    EXPECT_EQ(h.device->sentTcp6Count(), 2u);
+    h.stop();
+}
+
+APS_TEST(engine, config_audit_pause_applies_to_new_tcp_udp_and_v6) {
+    Harness h;
+    auto c = h.makeConfig();
+    c.rules.front().action = "block";
+    h.start(c);
+    h.engine->setEnabled(false);
+    h.pushConnectEvent(51104);
+    h.pushConnectEvent(51105, 100, kDstIp, 443, IPPROTO_UDP);
+    h.pushConnectEvent6(51106, 100);
+    h.device->pushTcp(buildTcpPacket(kAppIp, 51104, kDstIp, kDstPort, 1, 0, 0x02));
+    h.device->pushUdp(buildUdpPacket(kAppIp, 51105, kDstIp, 443));
+    h.device->pushTcp6(buildTcp6Packet(51106, 443, 0x02, 1));
+    EXPECT_TRUE(h.device->waitSent(1, 1500));
+    for (int i = 0; i < 100 && (!h.device->sentUdpCount() ||
+         !h.device->sentTcp6Count()); ++i) Sleep(10);
+    EXPECT_EQ(h.device->sentUdpCount(), 1u);
+    EXPECT_EQ(h.device->sentTcp6Count(), 1u);
+    EXPECT_EQ(h.engine->nat().size(), 0u);
+    h.stop();
+}
+
+APS_TEST(engine, config_audit_session_cap_respects_fail_mode) {
+    Harness h;
+    auto c = h.makeConfig();
+    // Force saturation without opening a pool of real relay connections.
+    c.advanced.maxSessions = 0;
+    c.failMode = "closed";
+    h.start(c);
+    h.pushConnectEvent(51107);
+    h.pushConnectEvent(51108, 200);
+    h.device->pushTcp(buildTcpPacket(kAppIp, 51107, kDstIp, kDstPort, 1, 0, 0x02));
+    h.device->pushTcp(buildTcpPacket(kAppIp, 51108, kDstIp, kDstPort, 1, 0, 0x02));
+    EXPECT_TRUE(h.device->waitSent(1, 2000));
+    const auto sent = h.device->sent();
+    if (!sent.empty()) EXPECT_EQ(parseSent(sent.front()).srcPort, 51108);
+    c.failMode = "open";
+    h.engine->reloadConfig(c);
+    h.pushConnectEvent(51109);
+    h.device->pushTcp(buildTcpPacket(kAppIp, 51109, kDstIp, kDstPort, 1, 0, 0x02));
+    EXPECT_TRUE(h.device->waitSent(2, 2000));
+    auto after = h.device->sent();
+    if (after.size() >= 2) {
+        EXPECT_EQ(parseSent(after[1]).srcPort, 51109);
+        EXPECT_EQ(parseSent(after[1]).dstIp, kDstIp);
+    }
+    h.stop();
+}
+
+APS_TEST(engine, default_failure_leaves_independent_outlet_and_dns_bridge_alive) {
+    Harness h;
+    MockSocks5Server failing;
+    failing.setBehavior(MockSocksBehavior::RefuseConnect);
+    EXPECT_TRUE(failing.start());
+    auto c = h.makeConfig();
+    Outlet other;
+    other.id = "independent";
+    other.port = c.proxy.port;
+    other.enabled = true;
+    c.outlets.push_back(other);
+    c.proxy.port = failing.port();
+    c.proxy.healthFailThreshold = 1;
+    h.start(c);
+    EXPECT_TRUE(h.waitStatus([](const std::string& s) {
+        return s.find("\"DEGRADED\"") != std::string::npos;
+    }, 2500));
+    auto& nat = h.engine->nat();
+    auto add = [&](uint16_t port, const std::string& outlet, bool dns) {
+        auto entry = nat.create(kAppIp, port, kDstIp, dns ? 53 : kDstPort,
+                                "r1", outlet, 100, nowMs(), dns);
+        entry->state.store(static_cast<int32_t>(NatState::Established));
+    };
+    add(51114, kDefaultOutletId, false);
+    add(51115, other.id, false);
+    add(51116, kDefaultOutletId, true);
+    EXPECT_TRUE(h.waitStatus([&](const std::string&) {
+        return nat.findByPort(51114) == nullptr;
+    }, 14000));
+    EXPECT_TRUE(nat.findByPort(51115) != nullptr);
+    EXPECT_TRUE(nat.findByPort(51116) != nullptr);
+    h.stop();
+}
+
+APS_TEST(engine, config_audit_nat_30_day_timeout_and_reload) {
+    Harness h;
+    auto c = h.makeConfig();
+    c.advanced.natIdleTimeoutS = 30 * 86400;
+    h.start(c);
+    auto& nat = h.engine->nat();
+    const auto now = nowMs();
+    auto add = [&](uint16_t port, int days) {
+        auto e = nat.create(kAppIp, port, kDstIp, kDstPort, "r1", kDefaultOutletId,
+                            100, now - days * 86400000LL);
+        e->state.store(static_cast<int32_t>(NatState::Established));
+    };
+    add(51110, 25);
+    add(51111, 31);
+    for (int i = 0; i < 150 && nat.findByPort(51111); ++i) Sleep(20);
+    EXPECT_TRUE(nat.findByPort(51111) == nullptr);
+    EXPECT_TRUE(nat.findByPort(51110) != nullptr);
+    c.advanced.natIdleTimeoutS = 20 * 86400;
+    h.engine->reloadConfig(c);
+    for (int i = 0; i < 150 && nat.findByPort(51110); ++i) Sleep(20);
+    EXPECT_EQ(nat.size(), 0u);
+    h.stop();
+}
+
+APS_TEST(engine, config_audit_manual_dns_auth_port_and_cache_reload) {
+    MockSocks5Server proxy;
+    proxy.setRequireAuth(true, "dns-user", "test-password");
+    EXPECT_TRUE(proxy.start());
+    TcpDnsResponder a, b;
+    EXPECT_TRUE(a.start());
+    EXPECT_TRUE(b.start());
+    Harness h;
+    auto c = h.makeConfig();
+    c.proxy.port = proxy.port();
+    c.proxy.username = "dns-user";
+    c.setPlainPassword("test-password");
+    c.proxy.clashApi.host.clear();
+    c.proxy.clashApi.port = 1;  // no controller, no automatic port scan
+    c.routing.dnsServers = {"127.0.0.1:" + std::to_string(a.port)};
+    std::atomic<int> dohCalls{0};
+    h.beforeStart = [&](Engine& engine) {
+        engine.setDohResolverForTest([&](uint16_t, uint32_t, const std::string&,
+                                       std::vector<uint32_t>&, int, std::string*) {
+            ++dohCalls;
+            return false;
+        });
+    };
+    h.start(c);
+    auto check = [&](size_t count, uint16_t expected) {
+        h.device->pushDns(buildUdpPacket(kAppIp, 53100, 0x72727272, 53,
+                                          dnsQueryBytes("config-audit.invalid")));
+        for (int i = 0; i < 200 && h.device->sentDnsCount() < count; ++i) Sleep(20);
+        EXPECT_EQ(h.device->sentDnsCount(), count);
+        if (h.device->sentDnsCount() >= count) {
+            const auto packet = h.device->sentDns(count - 1);
+            const uint8_t pattern[] = {9, 9, 9, 9};
+            EXPECT_TRUE(std::search(packet.begin(), packet.end(), pattern, pattern + 4)
+                        != packet.end());
+        }
+        bool reached = false;
+        for (size_t i = 0; i < proxy.requestCount(); ++i) {
+            auto request = proxy.request(i);
+            if (request.dstPort == expected && request.usedAuth &&
+                request.username == "dns-user") reached = true;
+        }
+        EXPECT_TRUE(reached);
+    };
+    check(1, a.port);
+    c.routing.dnsServers = {"127.0.0.1:" + std::to_string(b.port)};
+    h.engine->reloadConfig(c);
+    check(2, b.port);
+    EXPECT_EQ(dohCalls.load(), 0);
+    h.stop();
+    a.shutdown();
+    b.shutdown();
+    proxy.stop();
+}
+
 APS_TEST(engine, rule_process_ipv6_syn_is_dropped) {
     Harness h;
     h.start(h.makeConfig());
@@ -1917,6 +2135,55 @@ APS_TEST(engine, unavailable_selected_refresh_does_not_fall_back_to_sakura) {
     checkUnsupportedSubscription("verge-mihomo.exe", false, "已选中的内核当前不可用");
 }
 
+APS_TEST(engine, reload_updates_subscription_deadline_without_starting_extra_node_rounds) {
+    MockClashApi api;
+    api.latencies["node-a"] = 50;
+    EXPECT_TRUE(api.start());
+    std::atomic<int> lookups{0};
+    Harness h;
+    Config c = h.makeConfig();
+    c.proxy.clashApi.port = api.port();
+    c.nodeMonitor.nodeClasses.clear();
+    c.nodeMonitor.enabled = true;
+    c.nodeMonitor.intervalS = 3600;
+    c.subscription.autoRefresh = true;
+    c.subscription.startDelayMin = 60;
+    c.subscription.intervalHours = 0;
+    const auto kernel = makeKernel("clash-win64.exe", socks().port(), 0);
+    c.routing.autoOutletId = kernel.id;
+    h.beforeStart = [&](Engine& e) {
+        e.seedDiscoveredKernelsForTest({kernel});
+        e.setCfwProfileFinder([&] {
+            ++lookups;
+            return std::optional<subscription::ActiveProfile>();
+        });
+    };
+    h.start(c);
+    EXPECT_TRUE(h.waitStatus([](const std::string& status) {
+        return status.find("\"node\":\"node-a\"") != std::string::npos;
+    }, 4000));
+    const auto probes = api.versionHits();
+    EXPECT_GT(probes, 0u);
+    EXPECT_EQ(lookups.load(), 0);
+
+    // As in the startup test, an in-memory zero delay avoids a minute-long wait.
+    c.subscription.startDelayMin = 0;
+    h.engine->reloadConfig(c);
+    for (int i = 0; i < 150 && !lookups.load(); ++i) Sleep(10);
+    EXPECT_EQ(lookups.load(), 1);
+    EXPECT_EQ(api.versionHits(), probes);
+
+    // The old one-hour monitor wait must not survive a shorter interval.
+    // A periodic wake must not re-run the one-shot subscription either.
+    c.nodeMonitor.intervalS = 1;
+    h.engine->reloadConfig(c);
+    for (int i = 0; i < 300 && api.versionHits() == probes; ++i) Sleep(10);
+    EXPECT_GT(api.versionHits(), probes);
+    h.stop();
+    EXPECT_EQ(lookups.load(), 1);
+    EXPECT_TRUE(api.switches().empty());
+}
+
 APS_TEST(engine, sub_refresh_cfw_proceeds_without_sakura) {
     // Independence, positive side: with the CFW row SELECTED (and no
     // SakuraCat kernel running at all), the refresh updates CFW's profile
@@ -1989,6 +2256,33 @@ APS_TEST(engine, sub_refresh_cfw_proceeds_without_sakura) {
     }, 2000));
     h.stop();
     DeleteFileW(profPath.c_str());
+}
+
+APS_TEST(engine, authenticated_default_does_not_follow_another_kernel_port) {
+    Harness h;
+    MockSocks5Server other;
+    other.setBehavior(MockSocksBehavior::AcceptConnect);
+    EXPECT_TRUE(other.start());
+    const auto kernel = makeKernel("test-other.exe", other.port(), 1);
+    h.discoveryScan = [kernel](DiscoveryMode) { return std::vector<DiscoveredKernel>{kernel}; };
+    h.cacheLoader = [] { return std::vector<DiscoveredKernel>{}; };
+    auto c = h.makeConfig();
+    c.proxy.port = 1;
+    c.proxy.username = "private-user";
+    c.setPlainPassword("test-password");
+    h.start(c, true);
+    h.engine->adoptDiscoveries();
+    auto params = h.engine->outletParams(kDefaultOutletId);
+    EXPECT_EQ(params.proxy.port, 1);
+    EXPECT_STREQ(params.username, "private-user");
+    c.routing.autoOutletId = "auto-test-other.exe";
+    h.engine->reloadConfig(c);
+    params = h.engine->outletParams(c.routing.autoOutletId);
+    EXPECT_EQ(params.proxy.port, other.port());
+    EXPECT_TRUE(params.username.empty());
+    EXPECT_TRUE(params.password.empty());
+    h.stop();
+    saveKernelCache({});
 }
 
 APS_TEST(engine, default_egress_port_auto_follows_sole_live_kernel) {
@@ -2130,6 +2424,43 @@ APS_TEST(engine, stats_skipped_without_consumer) {
     }
     gate->store(true);
     EXPECT_TRUE(h.waitStats([](const std::string&) { return true; }, 3000));
+    h.stop();
+}
+
+APS_TEST(engine, relay_timeouts_follow_config_for_all_outlets) {
+    MockSocks5Server manual, discovered;
+    EXPECT_TRUE(manual.start());
+    EXPECT_TRUE(discovered.start());
+    Harness h;
+    auto c = h.makeConfig();
+    Outlet outlet;
+    outlet.id = "manual";
+    outlet.port = manual.port();
+    c.outlets.push_back(outlet);
+    const auto kernel = makeKernel("test-timeouts.exe", discovered.port(), 0);
+    c.routing.autoOutletId = kernel.id;
+    h.beforeStart = [&](Engine& e) { e.seedDiscoveredKernelsForTest({kernel}); };
+
+    auto check = [&](const std::string& id, int port) {
+        const auto params = h.engine->outletParams(id);
+        // An unavailable outlet falls back to the default, masking a missing assignment.
+        EXPECT_EQ(params.proxy.port, port);
+        EXPECT_EQ(params.connectTimeoutMs, c.proxy.connectTimeoutMs);
+        EXPECT_EQ(params.pumpTimeoutMs, c.proxy.ioTimeoutMs);
+    };
+    auto checkAll = [&] {
+        check(kDefaultOutletId, c.proxy.port);
+        check(outlet.id, outlet.port);
+        check(kernel.id, kernel.socksPort);
+    };
+
+    c.proxy.ioTimeoutMs = 15000;
+    h.start(c);
+    checkAll();
+    c.proxy.connectTimeoutMs = 2300;
+    c.proxy.ioTimeoutMs = 4000;
+    h.engine->reloadConfig(c);
+    checkAll();
     h.stop();
 }
 
@@ -4717,6 +5048,77 @@ APS_TEST(engine, inactive_kernel_status_is_bound_to_its_own_proxy_port) {
     saveKernelCache({});
 }
 
+APS_TEST(engine, health_first_failure_respects_threshold_and_skips_disabled_outlets) {
+    MockSocks5Server failing, disabled;
+    failing.setBehavior(MockSocksBehavior::RefuseConnect);
+    disabled.setBehavior(MockSocksBehavior::AcceptConnect);
+    EXPECT_TRUE(failing.start());
+    EXPECT_TRUE(disabled.start());
+    Harness h;
+    auto c = h.makeConfig();
+    c.proxy.port = failing.port();
+    c.proxy.healthIntervalS = 1;
+    c.proxy.healthFailThreshold = 2;
+    Outlet o;
+    o.id = "paused-health";
+    o.port = disabled.port();
+    o.enabled = false;
+    c.outlets.push_back(o);
+    h.start(c);
+    // One greeting connection and one refused CONNECT complete the first sample.
+    EXPECT_TRUE(h.waitStatus([&](const std::string&) {
+        return failing.completedConnectionCount() >= 2;
+    }, 2000));
+    Sleep(100);
+    EXPECT_EQ(failing.requestCount(), 1u);
+    EXPECT_TRUE(h.engine->outletHealthy(kDefaultOutletId));
+    EXPECT_TRUE(h.waitStatus([&](const std::string&) {
+        return !h.engine->outletHealthy(kDefaultOutletId);
+    }, 3000));
+    EXPECT_TRUE(failing.requestCount() >= 2);
+    EXPECT_EQ(disabled.completedConnectionCount(), 0u);
+    EXPECT_EQ(disabled.requestCount(), 0u);
+    c.outlets[0].enabled = true;
+    h.engine->reloadConfig(c);
+    EXPECT_TRUE(h.waitStatus([&](const std::string&) {
+        return disabled.requestCount() > 0;
+    }, 2000));
+    h.stop();
+}
+
+APS_TEST(engine, health_resolved_target_updates_live_monitor_and_reload_discards_old_url) {
+    MockSocks5Server proxy;
+    proxy.setBehavior(MockSocksBehavior::AcceptConnect); // never dials any target
+    EXPECT_TRUE(proxy.start());
+    Harness h;
+    auto c = h.makeConfig();
+    c.proxy.port = proxy.port();
+    c.proxy.healthIntervalS = 30;
+    c.nodeMonitor.delayUrl = "https://127.0.0.1:18443/check";
+    h.beforeStart = [](Engine& e) { e.setHealthProbeDstForTest({}); };
+    h.start(c);
+    EXPECT_TRUE(h.waitStatus([&](const std::string&) {
+        return proxy.completedConnectionCount() >= 1;
+    }, 2000));
+    EXPECT_EQ(proxy.requestCount(), 0u);
+    h.engine->resolveHealthProbeForTest();
+    EXPECT_TRUE(h.waitStatus([&](const std::string&) {
+        return proxy.requestCount() >= 1;
+    }, 2000));
+    if (proxy.requestCount() >= 1) EXPECT_EQ(proxy.request(0).dstPort, 18443);
+    c.nodeMonitor.delayUrl = "https://127.0.0.2:18444/check";
+    h.engine->reloadConfig(c);
+    h.engine->resolveHealthProbeForTest();
+    EXPECT_TRUE(h.waitStatus([&](const std::string&) {
+        return proxy.requestCount() >= 2;
+    }, 2000));
+    if (proxy.requestCount() >= 2) {
+        EXPECT_EQ(proxy.request(1).dstIp, 0x7F000002u);
+        EXPECT_EQ(proxy.request(1).dstPort, 18444);
+    }
+    h.stop();
+}
+
 APS_TEST(engine, health_probe_uses_configured_socks_credentials) {
     MockSocks5Server localSocks;
     localSocks.setRequireAuth(true, "test-user", "test-password");
@@ -5141,6 +5543,49 @@ APS_TEST(engine, adaptive_manual_test_has_no_matching_candidate_keeps_selection)
     EXPECT_TRUE(api.switches().empty());h.stop();
 }
 
+APS_TEST(engine, disable_during_discovery_cancels_queued_automatic_rounds) {
+    MockClashApi api;
+    api.nodes = {"slow", "fast"};
+    api.selectorNow = "slow";
+    api.latencies = {{"slow", 1500}, {"fast", 10}};
+    EXPECT_TRUE(api.start());
+    std::atomic<bool> scanning{false}, release{false};
+    Harness h;
+    auto c = h.makeConfig();
+    c.proxy.clashApi.port = api.port();
+    c.nodeMonitor.enabled = true;
+    c.nodeMonitor.nodeClasses.clear();
+    h.cacheLoader = [] { return std::vector<DiscoveredKernel>{}; };
+    h.discoveryScan = [&](DiscoveryMode mode) {
+        if (mode == DiscoveryMode::Full) {
+            // Queue targeted recovery alongside the automatic startup round.
+            h.engine->requestNodeSwitchRound(kDefaultOutletId, false);
+        } else if (mode == DiscoveryMode::Quick) {
+            scanning.store(true);
+            while (!release.load()) Sleep(5);
+        }
+        return std::vector<DiscoveredKernel>{};
+    };
+    h.start(c, true);
+    for (int i = 0; i < 300 && !scanning.load(); ++i) Sleep(10);
+    EXPECT_TRUE(scanning.load());
+    c.nodeMonitor.enabled = false;
+    h.engine->reloadConfig(c);
+    release.store(true);
+    EXPECT_TRUE(h.waitStatus([](const std::string& s) {
+        const auto row = outletStatusFor(s, kDefaultOutletId);
+        return row.find("switching") && !row.find("switching")->asBool();
+    }, 3000));
+    EXPECT_EQ(api.versionHits(), 0u);
+    EXPECT_TRUE(api.switches().empty());
+
+    // A new explicit full test is still allowed while auto-switch is off.
+    h.engine->requestNodeSwitchRound("", true);
+    for (int i = 0; i < 300 && api.switches().empty(); ++i) Sleep(10);
+    h.stop();
+    EXPECT_EQ(api.switches().size(), 1u);
+}
+
 APS_TEST(engine, adaptive_disabled_monitor_ignores_automatic_requests_but_accepts_manual_test) {
     MockClashApi api;api.selectorNow="日本-IEPL slow";
     api.nodes={api.selectorNow,"日本-IEPL best"};
@@ -5328,6 +5773,171 @@ APS_TEST(engine, incident_direct_mode_invalidates_previously_healthy_node) {
     EXPECT_TRUE(row.find("node") && row.find("node")->asString().empty());
     EXPECT_EQ(api.switches().size(), switches);
     h.stop();
+}
+
+namespace {
+// Keep the first scan behind the first accepted TCP session. Both proxies
+// echo locally so a successful round trip alone cannot mask a wrong outlet.
+struct ColdOutlet {
+    MockSocks5Server fallback, selected;
+    std::atomic<bool> release{false};
+    Harness h;
+    Config cfg;
+    DiscoveredKernel live;
+
+    explicit ColdOutlet(MockSocksBehavior behavior = MockSocksBehavior::EchoConnect) {
+        fallback.setBehavior(behavior);
+        selected.setBehavior(MockSocksBehavior::EchoConnect);
+        EXPECT_TRUE(fallback.start());
+        EXPECT_TRUE(selected.start());
+        live = makeKernel("cold-core.exe", selected.port(), 0);
+        cfg = h.makeConfig();
+        cfg.proxy.port = fallback.port();
+        cfg.proxy.clashApi.host.clear();
+        cfg.routing.autoOutletId = live.id;
+        h.cacheLoader = [this] {
+            auto cached = live;
+            cached.pid = cached.socksPort = 0;
+            return std::vector<DiscoveredKernel>{cached};
+        };
+        h.discoveryScan = [this](DiscoveryMode) {
+            for (int i = 0; i < 800 && !release.load(); ++i) Sleep(10);
+            return std::vector<DiscoveredKernel>{live};
+        };
+    }
+    ~ColdOutlet() {
+        release.store(true);
+        h.stop();
+    }
+
+    SOCKET sendRequest(uint32_t pid = 100, uint16_t dst = 8443) {
+        SOCKET client = net::makeTcpSocket();
+        auto local = net::toSockaddr({0x7F000001, 0});
+        EXPECT_EQ(bind(client, reinterpret_cast<sockaddr*>(&local), sizeof(local)), 0);
+        int length = sizeof(local);
+        getsockname(client, reinterpret_cast<sockaddr*>(&local), &length);
+        const auto port = ntohs(local.sin_port);
+        h.pushConnectEvent(port, pid, 0xC0000201, dst);
+        h.device->pushTcp(buildTcpPacket(kAppIp, port, 0xC0000201, dst, 1, 0, 0x02));
+        for (int i = 0; i < 100 && !h.engine->nat().findByPort(port); ++i) Sleep(10);
+        EXPECT_TRUE(h.engine->nat().findByPort(port) != nullptr);
+        const auto before = h.engine->relay().counters.accepted.load();
+        EXPECT_EQ(net::connectWithTimeout(client, {0x7F000001, h.engine->relay().listenPort()},
+                                          2000, nullptr), 0);
+        EXPECT_EQ(net::sendAll(client, "ping", 4, 1000), 0);
+        for (int i = 0; i < 100 && h.engine->relay().counters.accepted.load() == before; ++i)
+            Sleep(10);
+        EXPECT_TRUE(h.engine->relay().counters.accepted.load() > before);
+        return client;
+    }
+
+    static void expectEcho(SOCKET client) {
+        char reply[4]{};
+        EXPECT_EQ(net::recvExact(client, reply, 4, 2500), 4);
+        EXPECT_TRUE(std::string(reply, 4) == "ping");
+        net::closeSocket(client);
+    }
+    static int requests(MockSocks5Server& server, uint16_t dst = 8443) {
+        int n = 0;
+        for (size_t i = 0; i < server.requestCount(); ++i)
+            if (server.request(i).dstPort == dst) ++n; // exclude health probes
+        return n;
+    }
+};
+}  // namespace
+
+APS_TEST(engine, cold_outlet_waits_for_live_port_without_blocking_manual_outlet) {
+    ColdOutlet f;
+    Outlet manual;
+    manual.id = "independent";
+    manual.port = f.fallback.port();
+    f.cfg.outlets.push_back(manual);
+    Rule rule = f.cfg.rules.front();
+    rule.id = "other";
+    rule.path = "C:\\Other\\other.exe";
+    rule.outlet = manual.id;
+    f.cfg.rules.push_back(rule);
+    f.h.start(f.cfg, true);
+    SOCKET first = f.sendRequest();
+    // This second connection must finish while the first is pending.
+    ColdOutlet::expectEcho(f.sendRequest(200, 9443));
+    EXPECT_EQ(ColdOutlet::requests(f.fallback, 9443), 1);
+    EXPECT_EQ(ColdOutlet::requests(f.fallback), 0);
+    f.release.store(true);
+    ColdOutlet::expectEcho(first);
+    EXPECT_EQ(ColdOutlet::requests(f.selected), 1);
+    EXPECT_EQ(ColdOutlet::requests(f.fallback), 0);
+}
+
+APS_TEST(engine, cold_outlet_unhealthy_default_does_not_bypass_uncached_selection) {
+    ColdOutlet f(MockSocksBehavior::RefuseConnect);
+    f.h.cacheLoader = [] { return std::vector<DiscoveredKernel>{}; };
+    f.cfg.proxy.healthFailThreshold = 1;
+    f.h.start(f.cfg, true);
+    EXPECT_TRUE(f.h.waitStatus([&](const std::string&) {
+        return f.h.engine->state() == EngineState::Degraded;
+    }, 2000));
+    SOCKET first = f.sendRequest();
+    f.release.store(true);
+    ColdOutlet::expectEcho(first);
+    EXPECT_EQ(ColdOutlet::requests(f.selected), 1);
+    EXPECT_EQ(ColdOutlet::requests(f.fallback), 0);
+}
+
+APS_TEST(engine, cold_outlet_confirmed_missing_falls_back_only_after_scan) {
+    ColdOutlet f;
+    f.h.discoveryScan = [&f](DiscoveryMode) {
+        for (int i = 0; i < 800 && !f.release.load(); ++i) Sleep(10);
+        return std::vector<DiscoveredKernel>{};
+    };
+    f.h.start(f.cfg, true);
+    SOCKET first = f.sendRequest();
+    char ch{};
+    EXPECT_EQ(net::recvSome(first, &ch, 1, 300), -2);
+    EXPECT_EQ(ColdOutlet::requests(f.fallback), 0);
+    f.release.store(true);
+    ColdOutlet::expectEcho(first);
+    EXPECT_EQ(ColdOutlet::requests(f.fallback), 1);
+}
+
+APS_TEST(engine, cold_outlet_failed_scan_retries_without_sending_to_default) {
+    ColdOutlet f;
+    auto scan = f.h.discoveryScan;
+    std::atomic<int> calls{0};
+    f.h.discoveryScan = [&, scan](DiscoveryMode mode) {
+        if (++calls == 1) throw std::runtime_error("injected discovery failure");
+        return scan(mode);
+    };
+    f.h.start(f.cfg, true);
+    SOCKET first = f.sendRequest();
+    f.release.store(true);
+    ColdOutlet::expectEcho(first);
+    EXPECT_TRUE(calls.load() >= 2);
+    EXPECT_EQ(ColdOutlet::requests(f.selected), 1);
+    EXPECT_EQ(ColdOutlet::requests(f.fallback), 0);
+}
+
+APS_TEST(engine, cold_outlet_wait_has_deadline_and_is_cancellable) {
+    for (bool cancel : {false, true}) {
+        ColdOutlet f;
+        f.cfg.proxy.connectTimeoutMs = cancel ? 10000 : 300;
+        f.h.start(f.cfg, true);
+        SOCKET first = f.sendRequest();
+        char ch{};
+        EXPECT_EQ(net::recvSome(first, &ch, 1, 80), -2);
+        if (cancel) {
+            sockaddr_in local{};
+            int length = sizeof(local);
+            EXPECT_EQ(getsockname(first, reinterpret_cast<sockaddr*>(&local), &length), 0);
+            f.h.engine->relay().abortByPeer(0x7F000001, ntohs(local.sin_port));
+        }
+        const int result = net::recvSome(first, &ch, 1, 1500);
+        EXPECT_TRUE(result == 0 || result == -1);
+        net::closeSocket(first);
+        EXPECT_EQ(ColdOutlet::requests(f.selected), 0);
+        EXPECT_EQ(ColdOutlet::requests(f.fallback), 0);
+        f.release.store(true);
+    }
 }
 
 APS_TEST(engine, portless_cache_keeps_selected_instance_and_rediscovers_current_port) {

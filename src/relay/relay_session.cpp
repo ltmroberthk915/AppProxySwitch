@@ -25,7 +25,9 @@ static_assert(tls::kMaxClientHelloBytes <= kPumpBuf);
 RelaySession::RelaySession(uint64_t id, SOCKET appSock, net::Endpoint4 appPeer,
                            RelayTarget target, const RelayParams& params)
     : id_(id), appSock_(appSock), appPeer_(appPeer), target_(std::move(target)),
-      params_(params) {}
+      params_(params) {
+    if (target_.awaitOutlet) outletWaitStop_ = std::stop_source{};
+}
 
 RelaySession::~RelaySession() {
     closeSockets();
@@ -48,6 +50,9 @@ void RelaySession::replaceProxySocket(SOCKET socket) {
 
 bool RelaySession::runDnsBridge(RelayFailureKind& failureKind,
                                 std::string& err) {
+    // Keep the local DNS bridge's existing I/O timeout independent of
+    // the SOCKS tunnel's configurable no-progress deadline.
+    constexpr int kDnsIoTimeoutMs = 10000;
     enum class ReadResult { Ok, Eof, Error, Aborted };
     auto recvExactAbortable = [&](SOCKET s, char* data, size_t size,
                                   int timeoutMs) -> ReadResult {
@@ -103,17 +108,17 @@ bool RelaySession::runDnsBridge(RelayFailureKind& failureKind,
             static_cast<uint8_t>(query.size() >> 8),
             static_cast<uint8_t>(query.size() & 0xFF)};
         if (net::sendAll(socksSock_, reinterpret_cast<const char*>(qlen),
-                         sizeof(qlen), params_.pumpTimeoutMs) != 0 ||
+                         sizeof(qlen), kDnsIoTimeoutMs) != 0 ||
             net::sendAll(socksSock_,
                          reinterpret_cast<const char*>(query.data()),
-                         query.size(), params_.pumpTimeoutMs) != 0) {
+                         query.size(), kDnsIoTimeoutMs) != 0) {
             err = "TCP DNS fallback send: " + net::lastError();
             return false;
         }
         uint8_t rlen[2] = {};
         ReadResult rr = recvExactAbortable(
             socksSock_, reinterpret_cast<char*>(rlen), sizeof(rlen),
-            params_.pumpTimeoutMs);
+            kDnsIoTimeoutMs);
         if (rr != ReadResult::Ok) {
             err = rr == ReadResult::Aborted ? "aborted"
                                             : "TCP DNS fallback header failed";
@@ -128,7 +133,7 @@ bool RelaySession::runDnsBridge(RelayFailureKind& failureKind,
         response.resize(responseLen);
         rr = recvExactAbortable(
             socksSock_, reinterpret_cast<char*>(response.data()),
-            response.size(), params_.pumpTimeoutMs);
+            response.size(), kDnsIoTimeoutMs);
         if (rr != ReadResult::Ok) {
             err = rr == ReadResult::Aborted ? "aborted"
                                             : "TCP DNS fallback response failed";
@@ -198,10 +203,10 @@ bool RelaySession::runDnsBridge(RelayFailureKind& failureKind,
             static_cast<uint8_t>(response.size() >> 8),
             static_cast<uint8_t>(response.size() & 0xFF)};
         if (net::sendAll(appSock_, reinterpret_cast<const char*>(outLen),
-                         sizeof(outLen), params_.pumpTimeoutMs) != 0 ||
+                         sizeof(outLen), kDnsIoTimeoutMs) != 0 ||
             net::sendAll(appSock_,
                          reinterpret_cast<const char*>(response.data()),
-                         response.size(), params_.pumpTimeoutMs) != 0) {
+                         response.size(), kDnsIoTimeoutMs) != 0) {
             failureKind = abortFlag_.load() ? RelayFailureKind::Aborted
                                             : RelayFailureKind::Application;
             err = failureKind == RelayFailureKind::Aborted
@@ -222,6 +227,7 @@ bool RelaySession::runDnsBridge(RelayFailureKind& failureKind,
 
 void RelaySession::abort() {
     abortFlag_.store(true);
+    outletWaitStop_.request_stop();
     // Unblock select() immediately on both sockets.
     std::lock_guard<std::mutex> lock(socketsMu_);
     if (appSock_ != INVALID_SOCKET) shutdown(appSock_, SD_BOTH);
@@ -236,7 +242,7 @@ void RelaySession::run(std::function<void(RelaySession&)> onDone) {
     };
     const char* firstEof = "none";
     int64_t firstEofMs = -1;
-    const net::Endpoint4 proxy = target_.proxy.port != 0 ? target_.proxy : params_.proxy;
+    net::Endpoint4 proxy = target_.proxy.port != 0 ? target_.proxy : params_.proxy;
     net::Endpoint4 proxySource{};
     std::string tlsDomain, tlsName;
     const char* domainPolicy = "disabled";
@@ -313,6 +319,16 @@ void RelaySession::run(std::function<void(RelaySession&)> onDone) {
         return;
     }
 
+    if (target_.awaitOutlet) {
+        // No SOCKS connection or application bytes may reach a guessed port.
+        proxy = {};
+        if (!target_.awaitOutlet(params_, outletWaitStop_.get_token()) || abortFlag_.load()) {
+            net::enableAbortiveClose(appSock_);
+            finish(false, RelayFailureKind::Internal, "initial outlet discovery interrupted or timed out");
+            return;
+        }
+        proxy = params_.proxy;
+    }
     std::string err;
     SOCKET socks = INVALID_SOCKET;
     // The per-rule outlet overrides the server defaults (multi-egress).

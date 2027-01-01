@@ -11,6 +11,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,6 +54,8 @@ struct IRelaySessionSink {
     virtual void onClosed() = 0;
 };
 
+struct RelayParams;
+
 // Everything the relay needs to know about one redirected connection.
 struct RelayTarget {
     net::Endpoint4 origDst;
@@ -85,6 +88,9 @@ struct RelayTarget {
                        uint16_t dstPort, bool ok, RelayFailureKind failureKind,
                        const std::string& err, const std::string& domain)>
         onResult;
+    // Only for sessions accepted before their selected kernel is verified.
+    // Runs on the session worker, never on the listener or the packet pump.
+    std::function<bool(RelayParams&, std::stop_token)> awaitOutlet;
 };
 
 struct RelayParams {
@@ -139,6 +145,7 @@ private:
     net::Endpoint4 appPeer_;
     RelayTarget target_;
     RelayParams params_;
+    std::stop_source outletWaitStop_{std::nostopstate};
     std::atomic<bool> abortFlag_{false};
     std::atomic<bool> ok_{false};
     std::atomic<RelayFailureKind> failureKind_{RelayFailureKind::None};

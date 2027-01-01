@@ -305,6 +305,8 @@ struct TcpDnsFallbackServer {
                                    reinterpret_cast<char*>(msg.data()), n,
                                    3000) == static_cast<int>(n)) {
                     ++queries;
+                    // Exceed the test's SOCKS send budget before returning DNS data.
+                    Sleep(250);
                     if (msg.size() >= 12) {
                         msg[2] = 0x81;
                         msg[3] = 0x80;  // NOERROR/NODATA stand-in
@@ -527,7 +529,7 @@ APS_TEST(relay, stalled_send_has_bounded_deadline_and_correct_failure_side) {
         EXPECT_TRUE(proxy.start());
         RelayParams params;
         params.proxy = proxy.endpoint();
-        params.pumpTimeoutMs = 150;
+        params.pumpTimeoutMs = 5000;
         std::atomic<RelayFailureKind> outcome{RelayFailureKind::None};
         RelayServer relay;
         EXPECT_TRUE(relay.start(params, 0, [&](uint32_t, uint16_t) {
@@ -537,6 +539,9 @@ APS_TEST(relay, stalled_send_has_bounded_deadline_and_correct_failure_side) {
                              RelayFailureKind kind, const std::string&, const std::string&) { outcome.store(kind); };
             return std::optional<RelayTarget>(std::move(t));
         }, nullptr));
+        // The shorter reloaded deadline must apply to new sessions in either direction.
+        params.pumpTimeoutMs = 150;
+        relay.updateParams(params);
         PreparedClient cli;
         EXPECT_TRUE(cli.bind());
         int small = 1024;
@@ -580,6 +585,10 @@ APS_TEST(relay, slow_upload_reader_does_not_block_download_control) {
         net::sendAll(cli.s, bytes.data(), bytes.size(), 5000);
     });
     EXPECT_TRUE(waitUntil([&] { return proxy.ready.load(); }, 1500));
+    // This already accepted session must retain its original 5 s deadline
+    // through the proxy's 700 ms pause, even after lowering it for new flows.
+    params.pumpTimeoutMs = 150;
+    relay.updateParams(params);
     char control[4]{};
     EXPECT_EQ(net::recvExact(cli.s, control, sizeof(control), 2000), 4);
     EXPECT_TRUE(std::memcmp(control, "CTRL", 4) == 0);
@@ -822,7 +831,7 @@ APS_TEST(relay, tcp_dns_bridge_falls_back_to_exact_original_resolver) {
     EXPECT_TRUE(cli.bind());
     RelayParams params;
     params.connectTimeoutMs = 1500;
-    params.pumpTimeoutMs = 3000;
+    params.pumpTimeoutMs = 100;  // must not shorten the direct TCP DNS fallback
     RelayServer relay;
     EXPECT_TRUE(relay.start(params, 0, [&](uint32_t ip, uint16_t port) {
         if (ip != cli.local.ip || port != cli.local.port) {

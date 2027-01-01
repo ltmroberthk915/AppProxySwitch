@@ -76,7 +76,7 @@ struct NatEntry : public IRelaySessionSink {
 
 struct NatSweepConfig {
     int synTimeoutMs = 30000;
-    int idleTimeoutMs = 86400 * 1000;
+    int64_t idleTimeoutMs = 86400LL * 1000;
     int finGraceMs = 30000;
     int rstGraceMs = 2000;
 };

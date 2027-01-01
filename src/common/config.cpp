@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <shlobj.h>
 
+#include <cmath>
 #include <iterator>
 #include <string_view>
 
@@ -34,8 +35,8 @@ bool getInt(const json::Value& obj, const char* key, int& out, int lo, int hi,
         if (error) *error = std::string("field '") + key + "' must be a number";
         return false;
     }
-    int64_t n = v->asInt();
-    if (n < lo || n > hi) {
+    const double n = v->asNumber();
+    if (!std::isfinite(n) || n != std::trunc(n) || n < lo || n > hi) {
         if (error) *error = std::string("field '") + key + "' out of range";
         return false;
     }
@@ -533,6 +534,16 @@ bool Config::fromJson(const json::Value& v, Config& out, std::string* error,
         if (!getBool(*ro, "dns_cleanup", out.routing.dnsCleanup, error)) return false;
         if (!getBool(*ro, "dns_cleanup_global", out.routing.dnsCleanupGlobal, error)) return false;
         if (!getBool(*ro, "ipv6_enabled", out.routing.ipv6Enabled, error)) return false;
+        // v1 always bypasses loopback (including the relay) and has no
+        // IPv6 relay. Keep legacy files readable and report effective values.
+        if (!out.routing.bypassLoopback) {
+            if (warnings) warnings->push_back("routing.bypass_loopback=false unsupported; using true");
+            out.routing.bypassLoopback = true;
+        }
+        if (out.routing.ipv6Enabled) {
+            if (warnings) warnings->push_back("routing.ipv6_enabled=true unsupported; using false");
+            out.routing.ipv6Enabled = false;
+        }
         if (!getStr(*ro, "auto_outlet_id", out.routing.autoOutletId, error)) return false;
         if (!getBool(*ro, "cover_app_dir_always", out.routing.coverAppDirAlways, error)) return false;
         if (!getStrArray(*ro, "tls_domain_allowlist", out.routing.tlsDomainAllowlist, error)) return false;
@@ -666,6 +677,10 @@ bool Config::validate(std::string* error) const {
     }
     // Outlet checks: unique ids, loopback hosts, valid rule references.
     for (size_t i = 0; i < outlets.size(); ++i) {
+        if (outlets[i].id == "__default__") {
+            if (error) *error = "reserved outlet id: __default__";
+            return false;
+        }
         for (size_t j = i + 1; j < outlets.size(); ++j) {
             if (outlets[i].id == outlets[j].id) {
                 if (error) *error = "duplicate outlet id: " + outlets[i].id;

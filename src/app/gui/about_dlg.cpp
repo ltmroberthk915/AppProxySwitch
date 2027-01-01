@@ -10,10 +10,15 @@
 
 namespace aps::gui {
 
+bool applyAboutAutostart(bool confirmed, bool initial, bool enabled) {
+    return !confirmed || initial == enabled || setAutostart(enabled);
+}
+
 namespace {
 
 struct DlgState {
     HWND autostartCheck = nullptr;
+    bool initial = false;
 };
 
 constexpr int IDC_AUTOSTART = 4001;
@@ -61,8 +66,9 @@ LRESULT CALLBACK aboutProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                               Sc(12), y + Sc(6), Sc(420), Sc(22), wnd,
                               reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_AUTOSTART)), cs->hInstance,
                               nullptr);
+            st->initial = autostartEnabled();
             SendMessageW(st->autostartCheck, BM_SETCHECK,
-                         autostartEnabled() ? BST_CHECKED : BST_UNCHECKED, 0);
+                         st->initial ? BST_CHECKED : BST_UNCHECKED, 0);
             CreateWindowW(L"BUTTON", L"确定", WS_CHILD | WS_VISIBLE, Sc(486), y + Sc(36), Sc(76), Sc(26),
                           wnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDOK)), cs->hInstance, nullptr);
             EnumChildWindows(wnd, [](HWND h, LPARAM) -> BOOL {
@@ -72,7 +78,17 @@ LRESULT CALLBACK aboutProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         case WM_COMMAND: {
-            if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) DestroyWindow(wnd);
+            if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+                auto* st = reinterpret_cast<DlgState*>(GetWindowLongPtrW(wnd, GWLP_USERDATA));
+                if (st && st->autostartCheck) {
+                    const bool enabled = SendMessageW(st->autostartCheck, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    if (!applyAboutAutostart(LOWORD(wp) == IDOK, st->initial, enabled)) {
+                        MessageBoxW(wnd, L"无法更改开机启动设置。", txt::kAppTitle, MB_ICONERROR);
+                        return 0;
+                    }
+                }
+                DestroyWindow(wnd);
+            }
             return 0;
         }
         case WM_CLOSE:
@@ -80,12 +96,7 @@ LRESULT CALLBACK aboutProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_DESTROY: {
             auto* st = reinterpret_cast<DlgState*>(GetWindowLongPtrW(wnd, GWLP_USERDATA));
-            if (st) {
-                BOOL checked = SendMessageW(st->autostartCheck, BM_GETCHECK, 0, 0) ==
-                               BST_CHECKED;
-                setAutostart(checked != FALSE);
-                delete st;
-            }
+            delete st;
             PostQuitMessage(0);
             return 0;
         }

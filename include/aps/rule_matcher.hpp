@@ -40,7 +40,7 @@ public:
     bool shouldBlockUdp(const std::wstring& procPath, uint16_t dstPortHost) const;
 
     // True when `procPath` belongs to an ENABLED rule whose action blocks
-    // IPv6 (proxy or block; direct rules let IPv6 through unhindered).
+    // IPv6 (block unconditionally, proxy only with blockIpv6ForRules).
     // Used for the IPv6-TCP blocker: such processes have their IPv6 SYNs
     // dropped so happy-eyeballs falls back to the proxied IPv4 path.
     bool isEnabledRuleProcess(const std::wstring& procPath) const;

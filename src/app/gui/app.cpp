@@ -122,12 +122,6 @@ int runGui(HINSTANCE hInstance, int nCmdShow) {
                "starting a new UI anyway");
     }
 
-    // Metadata-only logs; separate file from the engine's so the two
-    // processes never contend for one handle.
-    std::wstring dataDir = aps::appDataDir();
-    if (!dataDir.empty()) {
-        log::init(dataDir + L"\\logs", log::Level::Info, 10, 5, L"aps-gui");
-    }
     diag("gui: pre-create");
     MainWindow* win = MainWindow::create(hInstance);
     diag(win->hwnd() ? "gui: window created" : "gui: WINDOW CREATE FAILED");

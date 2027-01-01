@@ -32,6 +32,7 @@ APS_TEST(config, defaults_are_valid) {
     EXPECT_EQ(c.version, 1);
     EXPECT_STREQ(c.proxy.host, "127.0.0.1");
     EXPECT_EQ(c.proxy.port, 7891);
+    EXPECT_EQ(c.proxy.ioTimeoutMs, 15000);
     EXPECT_STREQ(c.failMode, "open");
     EXPECT_TRUE(c.routing.bypassPrivate);
     EXPECT_TRUE(c.routing.blockUdpForRules);
@@ -91,6 +92,7 @@ APS_TEST(config, json_roundtrip) {
     r.includeChildren = false;
     c.rules.push_back(r);
     c.proxy.port = 7890;
+    c.proxy.ioTimeoutMs = 4321;
     c.proxy.username = "user";
     EXPECT_TRUE(c.nodeMonitor.repairPortConflicts);
     c.nodeMonitor.repairPortConflicts = false;
@@ -104,6 +106,7 @@ APS_TEST(config, json_roundtrip) {
     EXPECT_TRUE(Config::fromJson(j, back, &err, &warnings));
     if (!err.empty()) std::printf("    err: %s\n", err.c_str());
     EXPECT_EQ(back.proxy.port, 7890);
+    EXPECT_EQ(back.proxy.ioTimeoutMs, 4321);
     EXPECT_FALSE(back.nodeMonitor.repairPortConflicts);
     EXPECT_EQ(back.rules.size(), 1u);
     EXPECT_STREQ(back.rules[0].path, "C:\\Apps\\Telegram\\Telegram.exe");
@@ -278,6 +281,25 @@ APS_TEST(config, node_class_roundtrip) {
     EXPECT_TRUE(err.find("node_classes") != std::string::npos);
 }
 
+APS_TEST(config, reserved_routing_flags_report_their_effective_values) {
+    auto input = Config::makeDefault();
+    input.routing.bypassLoopback = false;
+    input.routing.ipv6Enabled = true;
+    Config parsed;
+    std::string err;
+    std::vector<std::string> warnings;
+    EXPECT_TRUE(Config::fromJson(input.toJson(), parsed, &err, &warnings));
+    EXPECT_TRUE(parsed.routing.bypassLoopback);
+    EXPECT_FALSE(parsed.routing.ipv6Enabled);
+    EXPECT_EQ(warnings.size(), 2u);
+    warnings.clear();
+    Config again;
+    EXPECT_TRUE(Config::fromJson(parsed.toJson(), again, &err, &warnings));
+    EXPECT_TRUE(warnings.empty());
+    EXPECT_TRUE(again.routing.bypassLoopback);
+    EXPECT_FALSE(again.routing.ipv6Enabled);
+}
+
 APS_TEST(config, rejects_bad_schema) {
     auto checkFails = [](const std::string& doc, const char* why) {
         json::Value v;
@@ -295,6 +317,9 @@ APS_TEST(config, rejects_bad_schema) {
     };
     checkFails("{\"version\":1,\"proxy\":{\"port\":\"7891\"}}", "port as string");
     checkFails("{\"version\":1,\"proxy\":{\"port\":99999}}", "port out of range");
+    checkFails(R"({"proxy":{"io_timeout_ms":15000.9}})", "fractional timeout");
+    checkFails(R"({"proxy":{"port":1e80}})", "oversize port");
+    checkFails(R"({"outlets":[{"id":"__default__","port":12345}]})", "reserved default outlet");
     checkFails("{\"version\":1,\"proxy\":{\"host\":\"8.8.8.8\"}}", "proxy host not loopback");
     checkFails("{\"version\":1,\"proxy\":{\"host\":\"not-an-ip\"}}", "bad host");
     checkFails("{\"version\":2}", "future version");
@@ -428,13 +453,17 @@ APS_TEST(config, self_heals_from_backup_when_deleted) {
     }
     if (!roamingDir.empty()) {
         std::wstring roamingBak = roamingDir + L"\\AppProxySwitch\\config.json.bak";
-        // Remove any pre-existing file, save via the temp path, and verify
-        // the roaming copy was NOT touched by this save.
-        DeleteFileW(roamingBak.c_str());
+        // Never remove a user's backup to establish a test precondition.
+        WIN32_FILE_ATTRIBUTE_DATA before{}, after{};
+        const BOOL existed = GetFileAttributesExW(roamingBak.c_str(), GetFileExInfoStandard, &before);
         EXPECT_TRUE(saveConfigFile(tmp.path, c, &err));
-        EXPECT_TRUE(GetFileAttributesW(roamingBak.c_str()) ==
-                    INVALID_FILE_ATTRIBUTES);
-        DeleteFileW(roamingBak.c_str());
+        const BOOL exists = GetFileAttributesExW(roamingBak.c_str(), GetFileExInfoStandard, &after);
+        EXPECT_EQ(existed, exists);
+        if (existed && exists) {
+            EXPECT_EQ(CompareFileTime(&before.ftLastWriteTime, &after.ftLastWriteTime), 0);
+            EXPECT_EQ(before.nFileSizeHigh, after.nFileSizeHigh);
+            EXPECT_EQ(before.nFileSizeLow, after.nFileSizeLow);
+        }
     }
 }
 

@@ -29,6 +29,7 @@ public:
     void onProxyTestResult(bool ok, const std::string& detail);
 
     void startEngineFromUi();
+    bool applyImportedConfig(Config imported, std::string* error);
 
 private:
     void buildUi();
@@ -40,14 +41,17 @@ private:
     void refreshEffectiveProxy(const json::Value* proxy);
     void refreshRules();
     void refreshStatusText();
-    void applyProxySettingsFromUi();
+    bool commitConfig(GuiConfigState next, std::string* error = nullptr);
+    bool applyProxySettingsFromUi();
+    void syncConfigControls();
     void testProxyAsync();
     void addRuleFromPath(const std::wstring& path, const wchar_t* name,
                          const Rule* fromDialog = nullptr);
     void deleteRuleUi(const std::string& ruleId);
     void editRuleUi(const std::string& ruleId);
     void toggleRule(const std::string& ruleId, bool enabled);
-    void stopEngineFromUi(bool confirm);
+    bool stopEngineFromUi();
+    void refreshPreferences();
     void clearLogs();
     void exitApp();
     void showFromUserRequest(const char* source);
@@ -58,6 +62,7 @@ private:
     HINSTANCE inst_ = nullptr;
     UINT taskbarCreatedMsg_ = 0;
     GuiConfigState cfg_;
+    FILETIME preferencesTime_{};
     RulesView rules_;
     ConnectionsView conns_;
     TrayIcon tray_;
@@ -151,6 +156,7 @@ private:
     std::string pendingTestRequestId_;
 
     std::string engineState_ = "STOPPED";
+    bool restartRequired_ = false;
     bool pipeConnected_ = false;
     std::atomic<bool> engineLaunching_{false};
     // Last rendered connections payload: identical payloads skip the

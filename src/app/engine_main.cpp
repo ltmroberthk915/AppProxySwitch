@@ -59,13 +59,6 @@ LONG WINAPI engineCrashHandler(EXCEPTION_POINTERS* ep) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-log::Level parseLogLevel(const std::string& s) {
-    if (s == "debug") return log::Level::Debug;
-    if (s == "warn") return log::Level::Warn;
-    if (s == "error") return log::Level::Error;
-    return log::Level::Info;
-}
-
 }  // namespace
 
 int runEngineMode(const std::wstring& configPath) {
@@ -90,6 +83,22 @@ int runEngineMode(const std::wstring& configPath) {
         }
     }
 
+    // Watch the config file: any save (GUI, scripts, hand-editing) reloads
+    // automatically. This removes the dependence on pipe RELOAD messages,
+    // which is fragile because the pipe is single-client.
+    auto configMtime = [&cfgPath]() -> int64_t {
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        if (GetFileAttributesExW(cfgPath.c_str(), GetFileExInfoStandard, &info)) {
+            ULARGE_INTEGER u;
+            u.LowPart = info.ftLastWriteTime.dwLowDateTime;
+            u.HighPart = info.ftLastWriteTime.dwHighDateTime;
+            return static_cast<int64_t>(u.QuadPart);
+        }
+        return 0;
+    };
+    // Sample before reading. A save during startup or a slow reload must
+    // remain visible to the next watcher tick.
+    int64_t lastMtime = configMtime();
     Config cfg;
     std::string cfgErr;
     std::vector<std::string> warnings;
@@ -103,8 +112,7 @@ int runEngineMode(const std::wstring& configPath) {
     }
     std::wstring dataDir = appDataDir();
     if (!dataDir.empty()) {
-        log::init(dataDir + L"\\logs", parseLogLevel(cfg.logging.level),
-                  cfg.logging.maxFileMb, cfg.logging.maxFiles);
+        log::init(dataDir + L"\\logs", cfg.logging);
     }
     if (!cfgErr.empty()) log::wf("{}", cfgErr);
     for (const auto& w : warnings) log::wf("config: {}", w);
@@ -144,26 +152,25 @@ int runEngineMode(const std::wstring& configPath) {
     HANDLE stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     std::atomic<bool> requestedStop{false};
 
-    // Watch the config file: any save (GUI, scripts, hand-editing) reloads
-    // automatically. This removes the dependence on pipe RELOAD messages,
-    // which is fragile because the pipe is single-client.
-    auto configMtime = [&cfgPath]() -> int64_t {
-        WIN32_FILE_ATTRIBUTE_DATA info{};
-        if (GetFileAttributesExW(cfgPath.c_str(), GetFileExInfoStandard, &info)) {
-            ULARGE_INTEGER u;
-            u.LowPart = info.ftLastWriteTime.dwLowDateTime;
-            u.HighPart = info.ftLastWriteTime.dwHighDateTime;
-            return static_cast<int64_t>(u.QuadPart);
-        }
-        return 0;
-    };
     // Shared between the pipe RELOAD handler and the watcher tick: a save
     // that is already applied via an explicit RELOAD must not be applied a
     // second time, and the two paths must never call reloadConfig
     // concurrently (concurrent health-monitor rebuilds used to destroy a
     // running monitor -> silent engine death on "测试并连接").
     std::mutex reloadMu;
-    int64_t lastMtime = configMtime();
+    auto reload = [&](int64_t observedMtime) {
+        Config next;
+        std::string error;
+        std::vector<std::string> notes;
+        lastMtime = observedMtime;
+        if (!loadConfigFile(cfgPath, next, &error, &notes, nullptr) || !next.validate(&error)) {
+            log::wf("config reload rejected: {}", error);
+            return;
+        }
+        log::configure(next.logging);
+        for (const auto& note : notes) log::wf("config: {}", note);
+        engine->reloadConfig(next);
+    };
 
     pipe->start(controlPipeName(), [&](const json::Value& msg) {
         std::string type;
@@ -175,17 +182,7 @@ int runEngineMode(const std::wstring& configPath) {
             pipe->sendLine(engine->statusJson());
         } else if (type == "RELOAD") {
             std::lock_guard<std::mutex> rlk(reloadMu);
-            Config c2;
-            std::string err2;
-            std::vector<std::string> w2;
-            bool def2 = false;
-            if (loadConfigFile(cfgPath, c2, &err2, &w2, &def2) && c2.validate(&err2)) {
-                engine->reloadConfig(c2);
-                log::setLevel(parseLogLevel(c2.logging.level));
-                lastMtime = configMtime();  // the watcher won't duplicate
-            } else {
-                log::wf("RELOAD rejected: {}", err2);
-            }
+            reload(configMtime());
         } else if (type == "STOP") {
             requestedStop.store(true);
             SetEvent(stopEvent);
@@ -227,23 +224,9 @@ int runEngineMode(const std::wstring& configPath) {
     // resumes through the normal path automatically). The 1s tick also
     // services the config-file watcher.
     while (WaitForSingleObject(stopEvent, 1000) == WAIT_TIMEOUT) {
-        int64_t mtime = configMtime();
-        if (mtime != lastMtime) {
-            std::lock_guard<std::mutex> rlk(reloadMu);
-            lastMtime = mtime;
-            Config c2;
-            std::string err2;
-            std::vector<std::string> w2;
-            bool def2 = false;
-            if (loadConfigFile(cfgPath, c2, &err2, &w2, &def2) && c2.validate(&err2)) {
-                engine->reloadConfig(c2);
-                log::setLevel(parseLogLevel(c2.logging.level));
-                log::ifmt("config file changed: auto-reloaded (rules={})", c2.rules.size());
-            } else {
-                log::wf("config change rejected: {}", err2);
-                lastMtime = configMtime();  // don't hammer on a corrupt file
-            }
-        }
+        std::lock_guard<std::mutex> rlk(reloadMu);
+        const int64_t mtime = configMtime();
+        if (mtime != lastMtime) reload(mtime);
     }
 
     pipe->sendLine(ipc::bye("stopped"));

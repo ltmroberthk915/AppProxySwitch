@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <algorithm>
+#include <chrono>
 
 #include "aps/kernel_discovery.hpp"
 #include "aps/clash_api.hpp"
@@ -12,6 +13,7 @@
 #include "aps/kernel_config.hpp"
 #include "aps/path_util.hpp"
 #include "aps/string_util.hpp"
+#include <filesystem>
 #include <fstream>
 #include "mock_clash_api.hpp"
 #include "mock_http_server.hpp"
@@ -386,6 +388,17 @@ APS_TEST(kdiscovery, process_named_pipe_requires_valid_version_not_just_auth_or_
 APS_TEST(kdiscovery, opaque_launch_recovers_suffixed_controller_without_cache) {
     const auto name = processNameOf(GetCurrentProcessId());
     const auto stem = name.substr(0, name.size() - 4);
+    // A busy sibling application shares the stem, but not the separator.
+    // Its names must not exhaust the 64-result budget for real controllers.
+    std::vector<HANDLE> unrelated;
+    const auto prefix = "\\\\.\\pipe\\" + stem + "Other-" + std::to_string(GetCurrentProcessId());
+    for (int i = 0; i < 80; ++i) {
+        const auto path = utf8ToWide(prefix + "-" + std::to_string(i));
+        HANDLE h = CreateNamedPipeW(path.c_str(), PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 256, 256, 0, nullptr);
+        if (h != INVALID_HANDLE_VALUE) unrelated.push_back(h);
+    }
+    EXPECT_EQ(unrelated.size(), 80u);
     for (const auto* suffix : {"-production-owner", "-sidecar-release-owner"}) {
         saveKernelCache({});
         PipeKernelFixture fixture(true, 0, false, true, "\\\\.\\pipe\\" + stem + suffix);
@@ -399,6 +412,56 @@ APS_TEST(kdiscovery, opaque_launch_recovers_suffixed_controller_without_cache) {
         }
         EXPECT_TRUE(found);
     }
+    for (HANDLE h : unrelated) CloseHandle(h);
+}
+
+APS_TEST(kdiscovery, renamed_controller_uses_instance_token_without_crossing_dev_boundary) {
+    const std::string token = "apsinstance123456789_" + std::to_string(GetCurrentProcessId());
+    for (const bool dev : {false, true}) {
+        const std::string prefix = dev ? "aps-sidecar-dev-" : "aps-sidecar-release-";
+        PipeKernelFixture fixture(true, 0, false, true, "\\\\.\\pipe\\" + prefix + token);
+        EXPECT_TRUE(fixture.started);
+        DiscoveredKernel cached;
+        cached.procName = processNameOf(fixture.process.dwProcessId);
+        cached.apiPipe = "\\\\.\\pipe\\aps-old-service-" + token;
+        saveKernelCache({cached});
+        bool found = false;
+        for (const auto& k : discoverProxyKernels(250, DiscoveryMode::Full)) {
+            if (k.pid != fixture.process.dwProcessId) continue;
+            found = true;
+            EXPECT_NE(k.socksPort, 0);
+            if (dev) EXPECT_FALSE(k.hasApi());
+            else EXPECT_STREQ(k.apiPipe, fixture.pipeName);
+        }
+        EXPECT_TRUE(found);
+    }
+    saveKernelCache({});
+}
+
+APS_TEST(kdiscovery, changed_scan_revalidates_previous_pipe_without_disk_cache) {
+    MockSocks5Server socks;
+    EXPECT_TRUE(socks.start());
+    aps::test::MockClashPipe pipe;
+    EXPECT_TRUE(pipe.start());
+    DiscoveredKernel cached;
+    cached.procName = processNameOf(GetCurrentProcessId());
+    cached.apiPipe = pipe.name;
+    saveKernelCache({cached});
+    DiscoverySnapshot snapshot;
+    auto scan = [&](DiscoveryMode mode) {
+        for (const auto& k : discoverProxyKernels(250, mode, &snapshot)) {
+            if (k.pid != GetCurrentProcessId()) continue;
+            EXPECT_EQ(k.socksPort, socks.port());
+            return k.apiPipe;
+        }
+        aps::test::reportFailure(__FILE__, __LINE__, "missing SOCKS listener");
+        return std::string();
+    };
+    EXPECT_STREQ(scan(DiscoveryMode::Full), pipe.name);
+    saveKernelCache({});
+    EXPECT_STREQ(scan(DiscoveryMode::Changed), pipe.name);
+    pipe.stop();
+    EXPECT_TRUE(scan(DiscoveryMode::Changed).empty());
 }
 
 APS_TEST(kdiscovery, suffixed_pipe_rejects_other_owner_before_http) {
@@ -536,6 +599,32 @@ APS_TEST(kdiscovery, cache_remembers_identity_and_secret_without_tcp_ports) {
     }
     EXPECT_TRUE(found);
     // Leave no junk behind for later runs.
+    saveKernelCache({});
+}
+
+APS_TEST(kdiscovery, stable_identity_does_not_rewrite_cache_on_port_changes) {
+    DiscoveredKernel k;
+    k.procName = "stable-core.exe";
+    k.id = "auto-stable-core.exe";
+    k.apiPipe = "\\\\.\\pipe\\aps-stable";
+    k.cmdline = "stable-core.exe -d test";
+    k.apiSecret = "fixture-secret";
+    k.socksPort = 47001;
+    saveKernelCache({k});
+    namespace fs = std::filesystem;
+    const fs::path file = fs::path(g_cache.directory) / "kernel_cache.json";
+    fs::last_write_time(file, fs::file_time_type::clock::now() - std::chrono::hours(1));
+    const auto before = fs::last_write_time(file);
+    k.socksPort = 47002;
+    mergeDiscoveredIntoCache({k});
+    mergeDiscoveredIntoCache({});
+    EXPECT_TRUE(fs::last_write_time(file) == before);
+    k.apiPipe = "\\\\.\\pipe\\aps-updated";
+    mergeDiscoveredIntoCache({k});
+    EXPECT_TRUE(fs::last_write_time(file) != before);
+    const auto saved = loadKernelCache();
+    EXPECT_EQ(saved.size(), 1u);
+    if (!saved.empty()) EXPECT_STREQ(saved.front().apiPipe, k.apiPipe);
     saveKernelCache({});
 }
 

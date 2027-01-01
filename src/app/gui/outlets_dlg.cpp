@@ -26,6 +26,7 @@ struct DlgState {
     HWND wnd = nullptr;
     HWND list = nullptr;
     std::vector<Outlet>* outlets = nullptr;
+    std::string* activeId = nullptr;
     bool confirmed = false;
 };
 
@@ -249,19 +250,22 @@ LRESULT CALLBACK dlgProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                     refreshList(st);
                 }
             } else if (id == IDC_DEL && sel >= 0) {
+                if (*st->activeId == (*st->outlets)[sel].id) st->activeId->clear();
                 st->outlets->erase(st->outlets->begin() + sel);
                 refreshList(st);
             } else if (id == IDC_ACTIVATE && sel >= 0) {
+                *st->activeId = (*st->outlets)[sel].id;
                 // Activate this outlet; deactivate ALL others (single-billing).
                 for (size_t i = 0; i < st->outlets->size(); ++i) {
                     (*st->outlets)[i].enabled = (i == static_cast<size_t>(sel));
                 }
                 refreshList(st);
             } else if (id == IDC_DISABLE && sel >= 0) {
+                if (*st->activeId == (*st->outlets)[sel].id) st->activeId->clear();
                 (*st->outlets)[sel].enabled = false;
                 refreshList(st);
             } else if (id == IDC_CLOSE || id == IDCANCEL) {
-                st->confirmed = true;
+                st->confirmed = id != IDCANCEL;
                 DestroyWindow(wnd);
             }
             return 0;
@@ -280,7 +284,7 @@ LRESULT CALLBACK dlgProc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 }  // namespace
 
-bool showOutletsDialog(HWND parent, std::vector<Outlet>& outlets) {
+bool showOutletsDialog(HWND parent, std::vector<Outlet>& outlets, std::string& activeId) {
     static bool registered = false;
     WNDCLASSW wc{};
     wc.lpfnWndProc = dlgProc;
@@ -294,6 +298,7 @@ bool showOutletsDialog(HWND parent, std::vector<Outlet>& outlets) {
     }
     DlgState st;
     st.outlets = &outlets;
+    st.activeId = &activeId;
     RECT prc{};
     GetWindowRect(parent, &prc);
     int w = Scaled(580), h = Scaled(330);

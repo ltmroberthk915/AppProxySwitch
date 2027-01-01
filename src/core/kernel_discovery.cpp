@@ -134,11 +134,11 @@ uint64_t processCreationTime(uint32_t pid) {
 std::vector<std::pair<uint32_t, uint16_t>> enumerateListeners() {
     std::vector<std::pair<uint32_t, uint16_t>> out;
     ULONG size = 0;
-    if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_ALL,
+    if (GetExtendedTcpTable(nullptr, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER,
                             0) == ERROR_INSUFFICIENT_BUFFER) {
         std::vector<uint8_t> buf(size);
         if (GetExtendedTcpTable(buf.data(), &size, FALSE, AF_INET,
-                                TCP_TABLE_OWNER_PID_ALL, 0) == NO_ERROR) {
+                                TCP_TABLE_OWNER_PID_LISTENER, 0) == NO_ERROR) {
             auto* table = reinterpret_cast<MIB_TCPTABLE_OWNER_PID*>(buf.data());
             for (DWORD i = 0; i < table->dwNumEntries; ++i) {
                 const auto& row = table->table[i];
@@ -196,18 +196,23 @@ bool probeSocksPort(uint16_t port, int timeout) {
                                nullptr, &err);
 }
 
-// Enumerate names only; opening every pipe even with metadata-only access
-// would consume other applications' pipe instances. Only observed names
-// matching a proven SOCKS process's executable stem are probe candidates.
-std::vector<std::string> localPipeNames() {
+// Ask NPFS to filter by executable or known instance token. Walking * with
+// FindNextFileW can consume seconds of kernel CPU on a busy machine. Limit
+// even a broad prefix, and never open unrelated pipes to inspect metadata.
+std::vector<std::string> localPipeNames(const std::string& pattern) {
     std::vector<std::string> names;
+    if (pattern.empty() || pattern == "*" ||
+        pattern.find_first_of("\\/?") != std::string::npos) return names;
+    const auto path = utf8ToWide("\\\\.\\pipe\\" + pattern);
     WIN32_FIND_DATAW data{};
-    HANDLE search = FindFirstFileW(L"\\\\.\\pipe\\*", &data);
+    HANDLE search = FindFirstFileW(path.c_str(), &data);
     if (search == INVALID_HANDLE_VALUE) return names;
+    constexpr unsigned maxMatches = 64;
+    unsigned count = 0;
     do {
         auto name = "\\\\.\\pipe\\" + wideToUtf8(data.cFileName);
         if (localControllerPipe(name)) names.push_back(std::move(name));
-    } while (FindNextFileW(search, &data));
+    } while (++count < maxMatches && FindNextFileW(search, &data));
     FindClose(search);
     return names;
 }
@@ -318,7 +323,7 @@ std::string parseConfigDirFromCmdline(const std::string& cmdline) {
 // ---------------------------------------------------------------------------
 
 namespace {
-void assignCacheIds(std::vector<DiscoveredKernel>& kernels) {
+bool assignCacheIds(std::vector<DiscoveredKernel>& kernels) {
     // Preserve the v1/v2 startup order when migrating, then retain those IDs
     // explicitly: changing random ports must not change an activated outlet.
     std::sort(kernels.begin(), kernels.end(), [](const auto& a, const auto& b) {
@@ -337,17 +342,20 @@ void assignCacheIds(std::vector<DiscoveredKernel>& kernels) {
                         [](unsigned char c) { return c >= '0' && c <= '9'; });
         if ((k.id != base && !suffix) || !used.insert(k.id).second) k.id.clear();
     }
+    bool repaired = false;
     for (auto& k : kernels) {
         if (!k.id.empty()) continue;
+        repaired = true;
         const std::string base = "auto-" + lower(k.procName);
         k.id = base;
         for (int n = 2; used.count(k.id); ++n) k.id = base + "#" + std::to_string(n);
         used.insert(k.id);
     }
+    return repaired;
 }
-} // namespace
 
-std::vector<DiscoveredKernel> loadKernelCache() {
+std::vector<DiscoveredKernel> readKernelCache(bool& needsRewrite) {
+    needsRewrite = true;
     std::vector<DiscoveredKernel> out;
     std::wstring dir = kernelCacheDirectory();
     if (dir.empty()) return out;
@@ -361,9 +369,11 @@ std::vector<DiscoveredKernel> loadKernelCache() {
     const json::Value* arr = root.find("kernels");
     if (!arr || !arr->isArray()) return out;
     const bool legacy = !root.find("version") || root.find("version")->asInt() < 3;
+    needsRewrite = legacy;
     for (size_t i = 0; i < arr->size(); ++i) {
         const json::Value& o = arr->at(i);
         if (!o.isObject()) continue;
+        if (o.find("cmdline") || o.find("socksPort") || o.find("apiPort")) needsRewrite = true;
         DiscoveredKernel k;
         const json::Value* n = o.find("procName");
         if (!n || n->asString().empty()) continue;
@@ -394,8 +404,14 @@ std::vector<DiscoveredKernel> loadKernelCache() {
         }
         out.push_back(std::move(k));
     }
-    assignCacheIds(out);
+    if (assignCacheIds(out)) needsRewrite = true;
     return out;
+}
+} // namespace
+
+std::vector<DiscoveredKernel> loadKernelCache() {
+    bool ignored;
+    return readKernelCache(ignored);
 }
 
 void saveKernelCache(const std::vector<DiscoveredKernel>& kernels) {
@@ -456,7 +472,8 @@ void setKernelCacheDirectoryForTests(const std::wstring& directory) {
 // Called by the engine when it adopts discovery results — discovery itself
 // stays side-effect free.
 void mergeDiscoveredIntoCache(const std::vector<DiscoveredKernel>& fresh) {
-    auto cache = loadKernelCache();
+    bool dirty;
+    auto cache = readKernelCache(dirty);
     for (const auto& k : fresh) {
         if (k.procName.empty()) continue;
         // A verified pipe is stronger identity than a directory: a service
@@ -476,6 +493,7 @@ void mergeDiscoveredIntoCache(const std::vector<DiscoveredKernel>& fresh) {
             // Adoption has already separated concurrent instances. A new ID
             // must not overwrite another instance sharing the same directory.
             cache.push_back(k);
+            dirty = true;
             continue;
         }
         for (auto& c : cache) {
@@ -497,17 +515,28 @@ void mergeDiscoveredIntoCache(const std::vector<DiscoveredKernel>& fresh) {
                 if (!sameDir && !sameApi) continue;
             }
             found = true;
-            if (!k.id.empty()) c.id = k.id;
+            auto update = [&](std::string& field, const std::string& value) {
+                if (field != value) {
+                    field = value;
+                    dirty = true;
+                }
+            };
+            if (!k.id.empty()) update(c.id, k.id);
             if (k.socksPort) c.socksPort = k.socksPort;
-            if (k.hasApi()) { c.apiPort = k.apiPort; c.apiPipe = k.apiPipe; }
-            if (!k.apiSecret.empty()) c.apiSecret = k.apiSecret;
-            if (!k.configDir.empty()) c.configDir = k.configDir;
-            if (!k.cmdline.empty()) c.cmdline = k.cmdline;
+            if (k.hasApi()) { c.apiPort = k.apiPort; update(c.apiPipe, k.apiPipe); }
+            if (!k.apiSecret.empty()) update(c.apiSecret, k.apiSecret);
+            if (!k.configDir.empty()) update(c.configDir, k.configDir);
+            if (!k.cmdline.empty()) update(c.cmdline, k.cmdline);
             break;
         }
-        if (!found) cache.push_back(k);
+        if (!found) {
+            cache.push_back(k);
+            dirty = true;
+        }
     }
-    saveKernelCache(cache);
+    // Port churn is runtime-only. Avoid encrypting and synchronously
+    // flushing the same persistent identity data on every monitor tick.
+    if (dirty) saveKernelCache(cache);
 }
 
 // ---------------------------------------------------------------------------
@@ -673,52 +702,77 @@ std::vector<DiscoveredKernel> discoverProxyKernels(int timeoutMs,
     // name/cache: requestControllerPipe verifies the CURRENT server PID
     // before writing HTTP (or a secret), then /version must identify Clash.
     // Do not scan arbitrary application pipes or guess wrapper directories.
-    std::vector<std::string> observedPipes;
-    bool pipesEnumerated = false;
+    std::map<std::string, std::vector<std::string>> pipeMatches;
+    auto matchingPipes = [&](const std::string& pattern) -> const auto& {
+        auto [it, inserted] = pipeMatches.try_emplace(pattern);
+        if (inserted) it->second = localPipeNames(pattern);
+        return it->second;
+    };
     for (const auto& [pid, launch] : launches) {
         auto slotIt = slots.find(pid);
         if (slotIt != slots.end() &&
             (slotIt->second.apiPort || !slotIt->second.apiPipe.empty())) continue;
         const auto& name = names.at(pid);
-        std::vector<std::string> candidates;
-        std::set<std::string> instanceKeys;
-        if (const auto key = controllerPipeInstanceKey(launch.pipe); !key.empty()) instanceKeys.insert(key);
-        for (const auto& c : cached) {
-            if (lower(c.procName) == lower(name) && localControllerPipe(c.apiPipe)) {
-                candidates.push_back(c.apiPipe);
-                if (const auto key = controllerPipeInstanceKey(c.apiPipe); !key.empty()) instanceKeys.insert(key);
-            }
-        }
-        if (slotIt != slots.end() && slotIt->second.socksPort) {
-            if (!pipesEnumerated) {
-                observedPipes = localPipeNames();
-                pipesEnumerated = true;
-            }
-            auto stem = lower(name);
-            if (stem.ends_with(".exe")) stem.resize(stem.size() - 4);
-            const auto prefix = "\\\\.\\pipe\\" + stem;
-            for (const auto& pipe : observedPipes) {
-                const auto folded = lower(pipe);
-                // Service/sidecar controllers now carry an instance suffix.
-                // The name only selects a candidate: its CURRENT server PID
-                // and a valid /version response still prove the association.
-                const auto key = controllerPipeInstanceKey(pipe);
-                if (folded == prefix || folded.starts_with(prefix + "-") ||
-                    (!key.empty() && instanceKeys.count(key)))
-                    candidates.push_back(pipe);
-            }
-        }
         std::set<std::string> tried;
         if (!launch.pipe.empty()) tried.insert(lower(launch.pipe));
-        for (const auto& pipe : candidates) {
-            if (!tried.insert(lower(pipe)).second) continue;
+        auto verifyPipe = [&](const std::string& pipe) {
+            if (!tried.insert(lower(pipe)).second) return false;
             auto p = ClashApiClient("127.0.0.1", 0, launch.secret, pipe, pid).probeAny(t);
-            if (!p.reachable || p.needSecret) continue;
+            if (!p.reachable || p.needSecret) return false;
             auto& slot = slots[pid];
             slot.apiPort = 0;
             slot.apiNeedSecret = false;
             slot.apiPipe = pipe;
-            break;
+            return true;
+        };
+        // Revalidate exact hints first. A successful hit needs no directory
+        // query, even for an opaque service with a suffixed controller name.
+        std::set<std::string> instanceKeys;
+        if (const auto key = controllerPipeInstanceKey(launch.pipe); !key.empty()) instanceKeys.insert(key);
+        if (previous) {
+            const auto old = previous->observed.find(pid);
+            if (old != previous->observed.end() && old->second.kernel.procName == name &&
+                old->second.creationTime && processCreationTime(pid) == old->second.creationTime &&
+                localControllerPipe(old->second.kernel.apiPipe) && verifyPipe(old->second.kernel.apiPipe))
+                continue;
+        }
+        bool verified = false;
+        for (const auto& c : cached) {
+            if (lower(c.procName) == lower(name) && localControllerPipe(c.apiPipe)) {
+                if (verifyPipe(c.apiPipe)) { verified = true; break; }
+                if (const auto key = controllerPipeInstanceKey(c.apiPipe); !key.empty()) instanceKeys.insert(key);
+            }
+        }
+        if (verified || slotIt == slots.end() || !slotIt->second.socksPort) continue;
+
+        auto stem = lower(name);
+        if (stem.ends_with(".exe")) stem.resize(stem.size() - 4);
+        if (!stem.empty() && stem.find_first_of("*?\\/") == std::string::npos) {
+            const auto prefix = "\\\\.\\pipe\\" + stem;
+            // Keep exact and suffixed matches separate so similarly named
+            // applications cannot consume the candidate budget.
+            const auto& exact = matchingPipes(stem);
+            if (std::any_of(exact.begin(), exact.end(), [&](const auto& pipe) {
+                    return lower(pipe) == prefix && verifyPipe(pipe);
+                })) continue;
+            for (const auto& pipe : matchingPipes(stem + "-*")) {
+                if (lower(pipe).starts_with(prefix + "-") && verifyPipe(pipe)) {
+                    verified = true;
+                    break;
+                }
+            }
+        }
+        // Service/sidecar moves may change the prefix. Preserve the
+        // dev/production boundary as well as server PID and /version checks.
+        for (const auto& key : instanceKeys) {
+            if (verified) break;
+            const auto token = key.starts_with("dev:") ? key.substr(4) : key;
+            for (const auto& pipe : matchingPipes("*-" + token)) {
+                if (controllerPipeInstanceKey(pipe) == key && verifyPipe(pipe)) {
+                    verified = true;
+                    break;
+                }
+            }
         }
     }
 

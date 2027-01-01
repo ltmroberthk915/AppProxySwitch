@@ -4,6 +4,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -24,7 +25,7 @@ public:
         // whose outbound is dead (the CFW false-healthy case: controller
         // /delay keeps reporting fine while SOCKS CONNECTs get RST'd) must
         // be detected — a bare TCP connect to the proxy port cannot.
-        net::Endpoint4 dst{0x01010101, 443};  // 1.1.1.1:443 (host order)
+        net::Endpoint4 dst{};  // greeting only until a probe target is known
         int intervalS = 10;
         int timeoutMs = 3000;
         int failThreshold = 2;
@@ -36,6 +37,7 @@ public:
     void start(const Params& params, StateCb onState);
     void stop();
     void updateParams(const Params& params);
+    void updateProbeTarget(net::Endpoint4 dst);
 
     bool healthy() const { return healthy_.load(); }
     int lastLatencyMs() const { return lastLatencyMs_.load(); }
@@ -46,6 +48,7 @@ private:
     std::atomic<bool> stopping_{false};
     std::thread thread_;
     std::mutex paramsMu_;
+    std::condition_variable paramsChanged_;
     Params params_;
     std::atomic<bool> healthy_{true};
     std::atomic<int> lastLatencyMs_{-1};

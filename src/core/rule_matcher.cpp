@@ -161,9 +161,10 @@ bool RuleMatcher::isEnabledRuleProcess(const std::wstring& procPath) const {
     if (isExcluded(procPath)) return false;
     const CompiledRule* hit = findEnabledRule(procPath);
     if (!hit) return false;
-    // proxy and block rules drop IPv6 SYNs (force IPv4 fallback); direct
-    // rules let IPv6 through unhindered.
-    return hit->action != "direct";
+    // A block rule can keep the IPv6 handle open even when the proxy
+    // fallback switch is off. Decide per process, as we do for UDP.
+    return hit->action == "block" ||
+           (hit->action != "direct" && cfg_.routing.blockIpv6ForRules);
 }
 
 bool RuleMatcher::hasEnabledBlockRule(const Config& cfg) {

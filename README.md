@@ -1,5 +1,7 @@
 # AppProxySwitch
 
+**1.3.11** 启动时，使用已选自动出口的连接会等待首次扫描，避免误连默认端口。SOCKS5 中继按配置判断写入停滞，默认连续 15 秒没有进展才超时。此版本还降低了后台扫描的 CPU 占用，修复多项配置未生效的问题。[版本说明](docs/RELEASE-1.3.11-DISCOVERY-CPU.md)
+
 **1.3.10** 支持按 SOCKS5 协议和监听进程识别新代理。Clash/Mihomo 内核发生端口冲突时，APS 默认自动分配可用端口并在界面显示结果。[版本说明](docs/RELEASE-1.3.10-PROXY-DISCOVERY.md)
 
 **1.3.9：** 修正外网回包的入站注入方向及每条连接的网卡归属；本机环回保持原路径。合成断开包不再跨线程借用其他连接的元数据。此次中断的因果关系及加速器共存仍需实机验收。见[版本说明](docs/RELEASE-1.3.9-TCP-RETURN-PATH.md)。
@@ -13,11 +15,11 @@
 Windows 按应用网络路由管理工具。将指定程序的 TCP 连接转发到本地 SOCKS5
 出口，支持独立规则、多出口、内核自动发现和活动连接查看。
 
-当前版本为 **1.3.10**。
+当前版本为 **1.3.11**。
 
 ## 下载
 
-在 [1.3.10 发布页](https://github.com/ltmroberthk915/AppProxySwitch/releases/tag/v1.3.10)
+在 [1.3.11 发布页](https://github.com/ltmroberthk915/AppProxySwitch/releases/tag/v1.3.11)
 下载 Windows x64 安装包或便携包。升级前正常停止引擎并从托盘退出程序。
 
 ## 1.3.2 更新
